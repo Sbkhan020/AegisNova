@@ -98,10 +98,11 @@ _Screenshots coming soon — add real captures of the dashboard, URL analyzer, a
 ```
 
 - **Frontend** (`frontend/`): React + TypeScript + Vite SPA (brand
-  `#05080F` / `#00FF88`, responsive with a mobile nav). JWTs are held in
-  browser memory (not `localStorage`), so a refresh logs you out. Pure
-  helpers live in `frontend/src/lib.ts` with unit tests in
-  `frontend/src/lib.test.ts`.
+  `#05080F` / `#00FF88`, responsive with a mobile nav). Access and rotating
+  refresh tokens are held in browser memory (not `localStorage`); expired
+  access tokens are refreshed automatically during the active tab session.
+  A full page reload intentionally requires signing in again. Pure helpers
+  live in `frontend/src/lib.ts` with unit tests in `frontend/src/lib.test.ts`.
 - **Backend** (`backend/app/`): FastAPI API — auth, models, schemas,
   passive analyzers (`analyzers.py`), rule-based assistant
   (`assistant.py`).
@@ -109,7 +110,8 @@ _Screenshots coming soon — add real captures of the dashboard, URL analyzer, a
   required in production.
 
 Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) ·
-[docs/API.md](docs/API.md) · [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+[docs/API.md](docs/API.md) · [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) ·
+[docs/FINALIZATION-2026-12-25.md](docs/FINALIZATION-2026-12-25.md)
 
 ## Requirements
 

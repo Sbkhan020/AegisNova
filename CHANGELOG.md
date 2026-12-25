@@ -7,7 +7,9 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
-Round 3 (working tree): frontend/CI/docs polish. Rounds 1–2 are merged.
+This archive includes the completed round 3 source changes plus a client-side
+refresh-token integration and documentation corrections prepared in this
+finalization pass. No GitHub push or release has been performed.
 
 ### Added
 - Analyzers/AI/threat-intel round 3: explainable `finding_details`
@@ -36,6 +38,13 @@ Round 3 (working tree): frontend/CI/docs polish. Rounds 1–2 are merged.
 - `docs/INSTALL.md` step-by-step installation guide.
 
 ### Fixed
+- Frontend API client now rotates the backend refresh token after an
+  authenticated request receives 401, retries the original request once,
+  shares concurrent refresh attempts, and clears the local session when
+  refresh is rejected. Tokens remain memory-only; a full page reload still
+  requires signing in again.
+- README now accurately documents the active-tab refresh behaviour and the
+  historical audit report is clearly labelled as a prior snapshot.
 - MFA setup now reads the backend's `otpauth_url` field (the
   authenticator URI/copy button never appeared before).
 - Registering with `REQUIRE_EMAIL_VERIFICATION=true` no longer drops

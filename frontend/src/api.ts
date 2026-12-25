@@ -7,9 +7,56 @@
 const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
 
 let token: string | null = null;
+let refreshToken: string | null = null;
+let tokenChangeHandler: ((value: string | null) => void) | null = null;
+let refreshInFlight: Promise<boolean> | null = null;
+
 export const setToken = (value: string | null) => {
   token = value;
+  if (value === null) refreshToken = null;
 };
+export const setRefreshToken = (value: string | null) => {
+  refreshToken = value;
+};
+export const setTokenChangeHandler = (
+  handler: ((value: string | null) => void) | null,
+) => {
+  tokenChangeHandler = handler;
+};
+
+/** Rotate the refresh token once when an authenticated API call expires.
+ * Tokens stay in memory; a full page reload intentionally requires sign-in. */
+async function rotateRefreshToken(): Promise<boolean> {
+  if (!refreshToken) return false;
+  if (refreshInFlight) return refreshInFlight;
+  const currentRefreshToken = refreshToken;
+  refreshInFlight = (async () => {
+    try {
+      const response = await fetch(`${API}/api/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: currentRefreshToken }),
+      });
+      if (!response.ok) throw new Error('Refresh rejected');
+      const data = await response.json();
+      if (typeof data?.access_token !== 'string' || typeof data?.refresh_token !== 'string') {
+        throw new Error('Invalid refresh response');
+      }
+      token = data.access_token;
+      refreshToken = data.refresh_token;
+      tokenChangeHandler?.(token);
+      return true;
+    } catch {
+      token = null;
+      refreshToken = null;
+      tokenChangeHandler?.(null);
+      return false;
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+  return refreshInFlight;
+}
 
 export class ApiError extends Error {
   status: number;
@@ -50,7 +97,11 @@ export function isMfaRequired(err: unknown): boolean {
   return err.data?.mfa_required === true;
 }
 
-async function request(path: string, options: RequestInit = {}): Promise<any> {
+async function request(
+  path: string,
+  options: RequestInit = {},
+  allowRefresh = true,
+): Promise<any> {
   const headers = new Headers(options.headers);
   if (token) headers.set('Authorization', `Bearer ${token}`);
   if (options.body && !(options.body instanceof FormData))
@@ -60,6 +111,12 @@ async function request(path: string, options: RequestInit = {}): Promise<any> {
     res = await fetch(`${API}${path}`, { ...options, headers });
   } catch {
     throw new ApiError('Cannot reach the AegisNova API. Check that the backend is running.', 0, null, null);
+  }
+  if (res.status === 401 && allowRefresh &&
+      refreshToken && path !== '/api/auth/refresh' &&
+      !path.startsWith('/api/auth/login') &&
+      !path.startsWith('/api/auth/register')) {
+    if (await rotateRefreshToken()) return request(path, options, false);
   }
   if (res.status === 204) return null;
   const text = await res.text().catch(() => '');
@@ -79,7 +136,7 @@ const post = (path: string, body?: unknown) =>
   request(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
 
 /** Authenticated file download (report JSON/PDF) via blob + object URL. */
-async function download(path: string, fallbackName: string): Promise<void> {
+async function download(path: string, fallbackName: string, allowRefresh = true): Promise<void> {
   const headers = new Headers();
   if (token) headers.set('Authorization', `Bearer ${token}`);
   let res: Response;
@@ -87,6 +144,9 @@ async function download(path: string, fallbackName: string): Promise<void> {
     res = await fetch(`${API}${path}`, { headers });
   } catch {
     throw new ApiError('Cannot reach the AegisNova API. Check that the backend is running.', 0, null, null);
+  }
+  if (res.status === 401 && allowRefresh && refreshToken) {
+    if (await rotateRefreshToken()) return download(path, fallbackName, false);
   }
   if (!res.ok) {
     const text = await res.text().catch(() => '');
