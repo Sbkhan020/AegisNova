@@ -2,6 +2,7 @@
 library only (no new dependency): a minimal, valid multi-page PDF with a
 correct cross-reference table."""
 
+import json
 import textwrap
 
 
@@ -93,10 +94,21 @@ def report_lines(report: dict) -> list[str]:
         "-" * 40,
     ]
     findings = scan.get("findings") or []
-    lines.extend(f"- {finding}" for finding in findings) if findings else lines.append("- None recorded")
+    details = scan.get("finding_details") or []
+    weights = {d.get("finding"): d.get("weight") for d in details if isinstance(d, dict)}
+    if findings:
+        for finding in findings:
+            weight = weights.get(finding)
+            suffix = f" (+{weight})" if isinstance(weight, int) else ""
+            lines.append(f"- {finding}{suffix}")
+    else:
+        lines.append("- None recorded")
     metadata = scan.get("metadata") or {}
     if metadata:
         lines += ["", "Metadata", "-" * 40]
-        lines.extend(f"{key}: {value}" for key, value in sorted(metadata.items()))
+        for key, value in sorted(metadata.items()):
+            if isinstance(value, (dict, list)):
+                value = json.dumps(value, ensure_ascii=False, sort_keys=True)
+            lines.append(f"{key}: {value}")
     lines += ["", report["disclaimer"]]
     return lines

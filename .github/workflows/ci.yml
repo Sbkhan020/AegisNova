@@ -52,7 +52,7 @@ jobs:
         run: python -m pytest tests -q
 
   frontend-build:
-    name: Frontend build
+    name: Frontend lint, tests & build
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -70,6 +70,16 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      # Lint gate: strict TypeScript incl. unused locals/parameters
+      # (no ESLint config yet — this is the honest current gate).
+      - name: Lint (tsc strict, unused checks)
+        run: npm run lint
+
+      # Unit tests: Node's built-in runner over tsc-compiled helpers
+      # (src/lib.test.ts); no extra test dependency.
+      - name: Unit tests
+        run: npm test
 
       # Build includes the TypeScript check (tsc -b && vite build).
       - name: Build

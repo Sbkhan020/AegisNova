@@ -12,6 +12,7 @@ def utcnow() -> datetime:
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (Index("ix_users_role_active", "role", "is_active"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     email: Mapped[str] = mapped_column(String(254), unique=True, index=True)
@@ -32,9 +33,14 @@ class User(Base):
     is_verified: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     # TOTP MFA. mfa_pending_secret holds a setup secret until the user proves
     # possession with a valid code; only then is it promoted to mfa_secret.
+    # Both store an "enc:v1:" Fernet ciphertext (key derived from SECRET_KEY),
+    # never the plaintext secret; pre-round-3 plaintext rows are migrated on
+    # next successful use. 255 chars fits the ciphertext.
     mfa_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
-    mfa_secret: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    mfa_pending_secret: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    mfa_secret: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    mfa_pending_secret: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Last accepted TOTP time-step; codes at or before it are replays.
+    mfa_last_timestep: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     # JSON list of SHA-256 hashes of single-use recovery codes (never plaintext).
     mfa_recovery_hashes: Mapped[str] = mapped_column(Text, default="[]", server_default="'[]'")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -67,6 +73,10 @@ class AuditLog(Base):
     bootstrap promotion, logout, scan deletion). Never store secrets here."""
 
     __tablename__ = "audit_log"
+    __table_args__ = (
+        Index("ix_audit_log_actor_created", "actor_id", "created_at"),
+        Index("ix_audit_log_action_created", "action", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     actor_id: Mapped[int | None] = mapped_column(
@@ -86,7 +96,10 @@ class AuthToken(Base):
     token for the same purpose supersedes this one)."""
 
     __tablename__ = "auth_tokens"
-    __table_args__ = (Index("ix_auth_tokens_hash", "token_hash"),)
+    __table_args__ = (
+        Index("ix_auth_tokens_user_purpose_used", "user_id", "purpose", "used_at"),
+        Index("ix_auth_tokens_expires", "expires_at"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
@@ -120,6 +133,7 @@ class ThreatIntelCheck(Base):
     Stores provider/kind/status only — never the looked-up value or any key."""
 
     __tablename__ = "threat_intel_checks"
+    __table_args__ = (Index("ix_threat_intel_provider_checked", "provider", "checked_at"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     provider: Mapped[str] = mapped_column(String(30), index=True)
@@ -127,4 +141,63 @@ class ThreatIntelCheck(Base):
     status: Mapped[str] = mapped_column(String(20))  # ok | unavailable | error | unsupported
     checked_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, index=True
+    )
+
+
+class RefreshSession(Base):
+    """One row per issued refresh token; rows sharing ``family_id`` are one
+    sign-in session across rotations.
+
+    Only the SHA-256 hash of the opaque token is stored. Rotation revokes
+    the presented row and links it to its replacement via
+    ``replaced_by_id``; presenting an already-rotated token is treated as
+    theft and revokes the whole family. ``expires_at`` is the family's
+    absolute expiry, copied unchanged on rotation. Access JWTs carry the
+    family id as ``sid`` so revoking a family also kills its access tokens.
+    ``user_agent``/``ip_address`` are the sign-in client's, shown back to the
+    account owner in the session list only."""
+
+    __tablename__ = "refresh_sessions"
+    __table_args__ = (
+        Index("ix_refresh_sessions_user_revoked", "user_id", "revoked_at"),
+        Index("ix_refresh_sessions_family", "family_id"),
+        Index("ix_refresh_sessions_expires", "expires_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    family_id: Mapped[str] = mapped_column(String(36))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    user_agent: Mapped[str] = mapped_column(String(300), default="", server_default="")
+    ip_address: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    replaced_by_id: Mapped[int | None] = mapped_column(
+        ForeignKey("refresh_sessions.id", ondelete="SET NULL"), nullable=True
+    )
+
+
+class AssistantUsage(Base):
+    """Per-user daily count of optional-AI provider attempts (UTC day).
+
+    Counts attempts reserved before the provider call so failures/retries
+    cannot be used to spend past AI_DAILY_REQUEST_LIMIT. Stores no message
+    content. Created by ensure_schema()/create_all on upgrade."""
+
+    __tablename__ = "assistant_usage"
+    __table_args__ = (
+        UniqueConstraint("user_id", "usage_date", name="uq_assistant_usage_user_day"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    usage_date: Mapped[str] = mapped_column(String(10))  # YYYY-MM-DD (UTC)
+    request_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )

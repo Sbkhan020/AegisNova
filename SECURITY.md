@@ -39,15 +39,15 @@ Please include, where possible:
 - Only test against **your own local instance** of AegisNova. Do not test against deployments you don't own or have explicit written permission to test.
 - The analyzers are intentionally passive (no URL fetching, no file execution, no port scanning). Reports that a heuristic result differs from another tool's verdict are generally **not** vulnerabilities — results are indicators, not guarantees.
 - Known limitations already documented in the README and
-  `docs/AUDIT-2026-12-25.md` (round 1: no MFA/password reset/email
-  verification — reset + MFA are round 2, in progress; per-process rate
-  limiter without Redis; SQLite for local dev; registration reveals
+  `docs/AUDIT-2026-12-25.md` (no refresh tokens/external IdPs;
+  per-process rate limiter without Redis; SQLite for local dev;
+  registration reveals
   whether an email is already registered; account-lockout can be abused
   to keep a known account locked) are roadmap items, not undisclosed
   vulnerabilities — though concrete exploit paths beyond those
   limitations are welcome reports.
 
-## Optional integrations (round 2)
+## Optional integrations
 
 SMTP (password reset), threat-intel providers, and AI assistant mode are
 **off unless explicitly configured** with their env keys (see README).

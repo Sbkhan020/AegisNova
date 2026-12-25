@@ -9,8 +9,8 @@ What does this PR change, and why? Link the related issue: Closes #
 - [ ] Tests only
 
 ## How was this tested?
-- [ ] Backend tests: `cd backend && python -m unittest discover -s tests`
-- [ ] Frontend build: `cd frontend && npm run build`
+- [ ] Backend tests + lint: `cd backend && python -m pytest tests -q && ruff check --select E9,F app tests`
+- [ ] Frontend lint + tests + build: `cd frontend && npm run lint && npm test && npm run build`
 - [ ] Manual check (describe): 
 
 ## Screenshots (UI changes)

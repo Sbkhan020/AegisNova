@@ -15,13 +15,27 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 
+from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .config import settings
-from .models import Scan, User
+from .models import AssistantUsage, Scan, User
 
 log = logging.getLogger("aegisnova.assistant")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects so the API key/message are never re-sent to a
+    different host than the operator-configured AI_BASE_URL."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 _INTENTS: list[tuple[str, str | None, str]] = [
     (
@@ -143,16 +157,29 @@ def _ai_reply(message: str, history: list[dict]) -> str | None:
     if parts.scheme not in {"https", "http"} or not parts.hostname:
         log.warning("AI_BASE_URL is not a valid http(s) URL; using fallback")
         return None
-    messages = [{"role": "system", "content": _SYSTEM_PROMPT}]
-    messages += [
-        {"role": turn["role"], "content": turn["content"]}
-        for turn in history[-20:]
-        if turn.get("role") in {"user", "assistant"} and turn.get("content")
-    ]
-    messages.append({"role": "user", "content": message})
-    payload = json.dumps(
-        {"model": settings.ai_model.strip(), "messages": messages, "temperature": 0.4}
-    ).encode()
+    # Input budget: oldest history turns are dropped first so a client
+    # cannot inflate provider cost with a huge transcript. The current
+    # message (already schema-capped at 1000 chars) is always kept.
+    budget = settings.ai_max_input_chars
+    kept: list[dict] = []
+    used = len(message)
+    for turn in reversed(history[-20:]):
+        if turn.get("role") not in {"user", "assistant"} or not turn.get("content"):
+            continue
+        content = str(turn["content"])[:1000]
+        if used + len(content) > budget:
+            break
+        kept.append({"role": turn["role"], "content": content})
+        used += len(content)
+    kept.reverse()
+    messages = [{"role": "system", "content": _SYSTEM_PROMPT}, *kept,
+                {"role": "user", "content": message}]
+    payload = json.dumps({
+        "model": settings.ai_model.strip(),
+        "messages": messages,
+        "temperature": 0.4,
+        "max_tokens": settings.ai_max_tokens,
+    }).encode()
     request = urllib.request.Request(
         f"{base}/chat/completions",
         data=payload,
@@ -163,7 +190,7 @@ def _ai_reply(message: str, history: list[dict]) -> str | None:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=settings.ai_timeout_seconds) as response:
+        with _OPENER.open(request, timeout=settings.ai_timeout_seconds) as response:
             body = json.loads(response.read(1_000_000).decode("utf-8", "replace"))
     except Exception as exc:  # HTTP error, timeout, DNS, bad JSON: fall back
         log.warning("AI provider request failed (%s); using fallback", type(exc).__name__)
@@ -178,14 +205,75 @@ def _ai_reply(message: str, history: list[dict]) -> str | None:
     return content.strip()[:8000]
 
 
+def _reserve_ai_usage(db: Session, user: User) -> tuple[bool, int]:
+    """Reserve one provider attempt against the per-user daily cap.
+
+    Returns (allowed, used_today). Attempts count even if the provider
+    then fails, so error retries cannot spend past the cap. The increment
+    is a single conditional UPDATE, so concurrent workers cannot both
+    slip past the limit. DB-backed: shared across workers."""
+    limit = settings.ai_daily_request_limit
+    today = datetime.now(timezone.utc).date().isoformat()
+    if limit <= 0:
+        return False, 0
+    exists = (
+        db.query(AssistantUsage.id)
+        .filter(AssistantUsage.user_id == user.id,
+                AssistantUsage.usage_date == today)
+        .first()
+    )
+    if exists is None:
+        db.add(AssistantUsage(user_id=user.id, usage_date=today, request_count=0))
+        try:
+            db.commit()
+        except IntegrityError:  # concurrent first-use created the row
+            db.rollback()
+    result = db.execute(
+        update(AssistantUsage)
+        .where(AssistantUsage.user_id == user.id,
+               AssistantUsage.usage_date == today,
+               AssistantUsage.request_count < limit)
+        .values(request_count=AssistantUsage.request_count + 1)
+    )
+    db.commit()
+    row = (
+        db.query(AssistantUsage.request_count)
+        .filter(AssistantUsage.user_id == user.id,
+                AssistantUsage.usage_date == today)
+        .first()
+    )
+    used = int(row[0]) if row else 0
+    return bool(result.rowcount), used
+
+
 def assistant_reply(message: str, db: Session, user: User, history: list[dict] | None = None) -> dict:
-    if settings.ai_configured:
-        reply = _ai_reply(message, history or [])
-        if reply:
-            return {
-                "reply": reply,
-                "mode": "ai",
-                "provider": _provider_name(),
-                "lesson_slug": None,
-            }
-    return _rule_based_reply(message, db, user)
+    """mode="ai" only when a configured provider actually answered;
+    otherwise the rule-based helper answers with mode="fallback" and an
+    honest fallback_reason (not_configured | daily_limit | provider_error).
+    The API key lives only in backend env and is never returned."""
+    if not settings.ai_configured:
+        result = _rule_based_reply(message, db, user)
+        result["fallback_reason"] = "not_configured"
+        return result
+    allowed, used = _reserve_ai_usage(db, user)
+    usage = {"ai_requests_today": used,
+             "ai_daily_limit": settings.ai_daily_request_limit}
+    if not allowed:
+        result = _rule_based_reply(message, db, user)
+        result["fallback_reason"] = "daily_limit"
+        result["usage"] = usage
+        return result
+    reply = _ai_reply(message, history or [])
+    if reply:
+        return {
+            "reply": reply,
+            "mode": "ai",
+            "provider": _provider_name(),
+            "lesson_slug": None,
+            "fallback_reason": None,
+            "usage": usage,
+        }
+    result = _rule_based_reply(message, db, user)
+    result["fallback_reason"] = "provider_error"
+    result["usage"] = usage
+    return result

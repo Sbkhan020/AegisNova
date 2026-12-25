@@ -134,12 +134,26 @@ class MfaTests(unittest.TestCase):
         self.assertEqual(missing.status_code, 401)
         self.assertEqual(missing.json()["detail"], "mfa_required")
         self.assertEqual(login(email, mfa_code="000000").status_code, 401)
+        # Round 3 replay protection: the code that enabled MFA is burned and
+        # cannot be replayed at login inside the same time-step.
+        self.assertEqual(login(email, mfa_code=totp_code(secret)).status_code, 401)
+
+        def next_window():
+            # Simulate the authenticator rolling to a fresh time-step
+            # without sleeping 30s: clear the last-accepted step.
+            with SessionLocal() as db:
+                row = db.query(User).filter(User.email == email).one()
+                row.mfa_last_timestep = 0
+                db.commit()
+
+        next_window()
         self.assertEqual(login(email, mfa_code=totp_code(secret)).status_code, 200)
 
         # Recovery code works exactly once.
         self.assertEqual(login(email, mfa_code=recovery[0]).status_code, 200)
         self.assertEqual(login(email, mfa_code=recovery[0]).status_code, 401)
 
+        next_window()  # disable needs a fresh code, not the login replay
         bad_disable = client.post(
             "/api/auth/mfa/disable",
             json={"password": "wrong-password-1", "code": totp_code(secret)}, headers=auth)
@@ -322,7 +336,7 @@ class AssistantRound2Tests(unittest.TestCase):
             return FakeResponse()
 
         try:
-            with mock.patch("app.assistant.urllib.request.urlopen", fake_urlopen):
+            with mock.patch("app.assistant._OPENER.open", fake_urlopen):
                 reply = client.post(
                     "/api/assistant",
                     json={"message": "phishing kya hai?",
@@ -336,7 +350,7 @@ class AssistantRound2Tests(unittest.TestCase):
             self.assertEqual(roles, ["system", "user", "user"])
             self.assertNotIn("test-key-not-real", reply.text)
 
-            with mock.patch("app.assistant.urllib.request.urlopen",
+            with mock.patch("app.assistant._OPENER.open",
                             side_effect=OSError("down")):
                 fallback = client.post("/api/assistant",
                                        json={"message": "phishing?"}, headers=auth)

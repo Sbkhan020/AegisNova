@@ -58,9 +58,11 @@ pip install ruff
 python -m pytest tests -q
 ruff check --select E9,F app tests
 
-# Frontend: type-check + production build
+# Frontend: lint (strict tsc) + unit tests + production build
 cd frontend
 npm ci
+npm run lint
+npm test
 npm run build
 ```
 

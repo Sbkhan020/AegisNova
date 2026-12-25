@@ -1,9 +1,8 @@
 // AegisNova API client.
 //
-// Defensive by design: several endpoints are being added on the backend in
-// parallel, so every call surfaces a typed ApiError (status + parsed detail)
-// and the UI feature-detects 404/501 responses instead of assuming a route
-// exists. Nothing here fabricates data when a route is missing.
+// Every call surfaces a typed ApiError (status + parsed detail). The UI
+// feature-detects 404/501 responses so an older backend degrades with an
+// honest message instead of fabricated data.
 
 const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
 
@@ -122,16 +121,21 @@ export const api = {
   // Existing backend semantics: POST /api/auth/logout revokes every token
   // issued for the account, i.e. it signs out all sessions.
   logout: () => post('/api/auth/logout'),
-  logoutAll: () => post('/api/auth/logout'),
+  logoutAll: () => post('/api/auth/sessions/revoke-all'),
   // Session listing is feature-detected: 404 means "not offered here".
   sessions: () => request('/api/auth/sessions'),
 
-  // --- Password reset (new) ---
+  // --- Email verification ---
+  verifyEmailRequest: (email: string) => post('/api/auth/verify-email/request', { email }),
+  verifyEmail: (tokenValue: string) => post('/api/auth/verify-email', { token: tokenValue }),
+
+  // --- Password reset ---
   passwordResetRequest: (email: string) => post('/api/auth/password-reset/request', { email }),
   passwordResetConfirm: (tokenValue: string, newPassword: string) =>
     post('/api/auth/password-reset/confirm', { token: tokenValue, new_password: newPassword }),
 
-  // --- MFA / TOTP (new) ---
+  // --- MFA / TOTP ---
+  mfaStatus: () => request('/api/auth/mfa'),
   mfaSetup: () => post('/api/auth/mfa/setup', {}),
   mfaEnable: (code: string) => post('/api/auth/mfa/enable', { code }),
   mfaDisable: (password: string, code: string) => post('/api/auth/mfa/disable', { password, code }),
@@ -140,6 +144,7 @@ export const api = {
   dashboard: () => request('/api/dashboard'),
   scans: () => request('/api/scans'),
   detail: (id: number) => request(`/api/scans/${id}`),
+  deleteScan: (id: number) => request(`/api/scans/${id}`, { method: 'DELETE' }),
   url: (url: string) => post('/api/scans/url', { url }),
   email: (content: string) => post('/api/scans/email', { content }),
   network: (scope: string) => post('/api/scans/network', { scope }),
@@ -149,15 +154,15 @@ export const api = {
     return request('/api/scans/file', { method: 'POST', body: f });
   },
 
-  // --- Report export (new): authenticated blob downloads ---
+  // --- Report export: authenticated blob downloads ---
   downloadReport: (id: number, format: 'json' | 'pdf') =>
     download(`/api/scans/${id}/report.${format}`, `aegisnova-report-${id}.${format}`),
 
-  // --- Threat intelligence (new) ---
+  // --- Threat intelligence (optional providers) ---
   threatIntelStatus: () => request('/api/threat-intel/status'),
   threatIntelLookup: (kind: string, value: string) => post('/api/threat-intel/lookup', { kind, value }),
 
-  // --- Learning progress (new) ---
+  // --- Learning progress ---
   learningProgress: () => request('/api/learning/progress'),
   saveLearningProgress: (body: unknown) => post('/api/learning/progress', body),
 
@@ -165,7 +170,9 @@ export const api = {
   assistant: (message: string, history: { role: string; content: string }[]) =>
     post('/api/assistant', { message, history }),
 
-  // --- Admin (existing overview + new health, feature-detected) ---
-  admin: () => request('/api/admin/overview'),
+  // --- Admin ---
+  admin: (limit = 50, offset = 0) => request(`/api/admin/overview?limit=${limit}&offset=${offset}`),
   adminHealth: () => request('/api/admin/health'),
+  adminUpdateUser: (id: number, body: { role?: string; is_active?: boolean }) =>
+    request(`/api/admin/users/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
 };

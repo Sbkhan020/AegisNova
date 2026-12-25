@@ -1,3 +1,4 @@
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
@@ -68,6 +69,16 @@ def _reject_common(value: str) -> str:
     return value
 
 
+class RefreshIn(_StrictModel):
+    refresh_token: str = Field(min_length=20, max_length=256)
+
+
+class LogoutIn(_StrictModel):
+    # Optional: with a refresh token, only that session is revoked; without
+    # one, logout keeps its historical revoke-everything semantics.
+    refresh_token: str | None = Field(default=None, max_length=256)
+
+
 class PasswordResetRequestIn(_StrictModel):
     email: EmailStr
 
@@ -99,8 +110,21 @@ class MfaDisableIn(_StrictModel):
     code: str = Field(min_length=6, max_length=32)
 
 
+def _clean_text(value: str) -> str:
+    """Strip surrounding whitespace; reject NUL/control characters (except
+    newline/tab) that have no place in URLs, indicators or chat text."""
+    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", value):
+        raise ValueError("Value contains control characters")
+    return value.strip()
+
+
 class URLIn(_StrictModel):
     url: str = Field(min_length=4, max_length=2048)
+
+    @field_validator("url")
+    @classmethod
+    def _clean_url(cls, value: str) -> str:
+        return _clean_text(value)
 
 
 class EmailIn(_StrictModel):
@@ -118,9 +142,25 @@ class AssistantTurn(_StrictModel):
     role: Literal["user", "assistant"]
     content: str = Field(min_length=1, max_length=1000)
 
+    @field_validator("content")
+    @classmethod
+    def _clean_content(cls, value: str) -> str:
+        cleaned = _clean_text(value)
+        if not cleaned:
+            raise ValueError("Content must not be blank")
+        return cleaned
+
 
 class AssistantIn(_StrictModel):
     message: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("message")
+    @classmethod
+    def _clean_message(cls, value: str) -> str:
+        cleaned = _clean_text(value)
+        if not cleaned:
+            raise ValueError("Message must not be blank")
+        return cleaned
     # Prior conversation turns, oldest first. Capped so a client cannot
     # inflate the upstream AI request without bound.
     history: list[AssistantTurn] = Field(default_factory=list, max_length=20)
@@ -129,6 +169,11 @@ class AssistantIn(_StrictModel):
 class ThreatIntelLookupIn(_StrictModel):
     kind: Literal["domain", "url", "hash"]
     value: str = Field(min_length=3, max_length=2048)
+
+    @field_validator("value")
+    @classmethod
+    def _clean_value(cls, value: str) -> str:
+        return _clean_text(value)
 
 
 class LearningProgressIn(_StrictModel):

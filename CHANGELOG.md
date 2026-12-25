@@ -7,39 +7,72 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
-Round 2 (in progress). Items are listed as they land; anything not yet
-merged/verified is marked as such — see `docs/API.md` for the round-2
-endpoint contract and its verification status.
+Round 3 (working tree): frontend/CI/docs polish. Rounds 1–2 are merged.
 
 ### Added
-- Documentation set: `docs/AUDIT-2026-12-25.md` (honest repo audit),
-  `docs/ARCHITECTURE.md`, `docs/API.md`, `docs/DEPLOYMENT.md`
-  (production build, database, env, pre-launch checklist,
-  backup/recovery).
-- Dependabot configuration (`.github/dependabot.yml`): weekly pip
-  (`/backend`), npm (`/frontend`), and GitHub Actions updates.
-- CI: backend lint gate with ruff; dependency-audit job running
-  `pip-audit` and `npm audit --audit-level=high`. The audit job is
-  **advisory (non-blocking)** until the baseline is triaged — findings
-  are printed in the CI log.
-- Round-2 features (in progress in the working tree, documented in
-  `docs/API.md`): password reset + email verification via SMTP, TOTP
-  MFA with recovery codes, session listing/revoke-all, optional
-  threat-intel status/lookup (VirusTotal/URLhaus/PhishTank),
-  server-side report export (JSON/PDF), server-side learning progress,
-  admin health endpoint, and honest assistant mode reporting
-  (`mode="ai"` vs `mode="fallback"`).
-- Open-source readiness documentation: expanded README, CONTRIBUTING, SECURITY policy, Code of Conduct, issue/PR templates, and CI workflow (frontend build + backend tests).
+- Analyzers/AI/threat-intel round 3: explainable `finding_details`
+  (weight + category per finding) on every scan; URL normalisation,
+  punycode/homograph (mixed-script + confusable skeleton), obfuscated-IP
+  (`0x7f.1`, `2130706433`) and path/query signals; phishing anchor-text
+  mismatch, defanged-link, sender-lookalike/freemail and
+  SPF/DKIM/DMARC summary checks; file HTML/SVG phishing-page, filename
+  bidi-spoofing, archive traversal/encrypted/nested and OOXML
+  external-relationship checks; opt-in hash reputation
+  (`check_reputation=true`, hash only, never the file). Nova AI:
+  startup-validated HTTPS provider config, no-redirect calls,
+  `AI_MAX_TOKENS`/`AI_MAX_INPUT_CHARS`/DB-backed per-user
+  `AI_DAILY_REQUEST_LIMIT`, honest `fallback_reason`. Threat intel:
+  fixed-host no-redirect lookups with `error_code`, `attribution`,
+  `provider_timestamp` and richer VirusTotal/URLhaus/PhishTank parsing.
+- Frontend unit tests (`frontend/src/lib.test.ts`, Node built-in runner,
+  `npm test`) for the pure helpers extracted to `frontend/src/lib.ts`;
+  CI frontend job now runs lint (strict tsc) + tests + build.
+- Profile page (server account details + real activity counts), email
+  verification UI (incl. resend and labelled development token), admin
+  role/active actions with search + load-more, history search/risk
+  filter + per-scan delete, clickable high-risk notifications, inline
+  analyzer results, mobile "More" menu reaching every page (scanners,
+  Nova, admin, profile), homepage feature list with working CTAs.
+- `docs/INSTALL.md` step-by-step installation guide.
+
+### Fixed
+- MFA setup now reads the backend's `otpauth_url` field (the
+  authenticator URI/copy button never appeared before).
+- Registering with `REQUIRE_EMAIL_VERIFICATION=true` no longer drops
+  the user into a broken signed-in shell with no token; unverified
+  login routes to the verification screen.
+- Dashboard "recent by type" counts (array values were normalised to
+  NaN and dropped; the `phishing`/`email` alias double-counted).
+- Notifications no longer pretend to have read/unread state; the badge
+  counts recent high-risk alerts and each opens its report.
+- Admin panel loading/error/retry states (previously stuck on
+  "Loading…" after an error), structured health view, real DB counts.
+- Settings: live MFA status sync, session issue/expiry times and the
+  stateless-JWT note, sign-out-everywhere uses the revoke-all endpoint.
+- Report page empty state instead of a blank screen; assistant prompt
+  chips disabled while a reply is in flight.
 
 ### Changed
-- README upgraded: features, tech stack, architecture, installation,
-  full env table (including round-2 AI/SMTP/threat-intel keys),
-  screenshots placeholder (none in repo yet), API/security/limitations/
-  roadmap/contribution sections. Fixed stale round-1 claims: MIT license
-  is present, `SECRET_KEY` minimum is 32 chars, tests run with pytest.
-- CONTRIBUTING/SECURITY updated for ruff, dependency audits, Dependabot,
-  and round-2 integration risks (SMTP/AI/threat-intel secrets and
-  third-party data sharing).
+- Docs (README, API, ARCHITECTURE, SECURITY, DEPLOYMENT, CONTRIBUTING,
+  PR template) updated for merged round 2 — no more "in progress"
+  claims; screenshots remain an honest TODO (none in repo yet).
+
+## Round 2 (merged)
+
+### Added
+- Password reset + email verification via SMTP, TOTP MFA with recovery
+  codes, session listing/revoke-all, optional threat-intel
+  status/lookup (VirusTotal/URLhaus/PhishTank), server-side report
+  export (JSON/PDF), server-side learning progress, admin health
+  endpoint, and honest assistant mode reporting (`mode="ai"` vs
+  `mode="fallback"`).
+- Documentation set: `docs/AUDIT-2026-12-25.md` (honest repo audit),
+  `docs/ARCHITECTURE.md`, `docs/API.md`, `docs/DEPLOYMENT.md`.
+- Dependabot (weekly pip/npm/GitHub Actions) and CI dependency audits
+  (`pip-audit`, `npm audit --audit-level=high`, advisory/non-blocking
+  until the baseline is triaged); backend ruff lint gate.
+- Open-source readiness: expanded README, CONTRIBUTING, SECURITY
+  policy, Code of Conduct, issue/PR templates, CI workflow.
 
 <!-- Maintainer: move items below into a dated release section when you tag a release,
      e.g. ## [1.0.0] - YYYY-MM-DD -->

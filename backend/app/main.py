@@ -1,3 +1,4 @@
+import hmac
 import json
 import logging
 import re
@@ -5,7 +6,7 @@ import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -22,16 +23,21 @@ from .mailer import send_email
 from .reports import build_report_pdf, report_lines
 from .config import settings
 from .db import SessionLocal, ensure_schema, get_db
-from .models import AuditLog, AuthToken, LearningProgress, Scan, ThreatIntelCheck, User
+from .models import (
+    AuditLog, AuthToken, LearningProgress, RefreshSession, Scan, ThreatIntelCheck, User,
+)
 from .schemas import (
-    AdminUserPatch, AssistantIn, EmailIn, LearningProgressIn, LoginIn, MfaCodeIn,
-    MfaDisableIn, NetworkIn, PasswordResetConfirmIn, PasswordResetRequestIn, RegisterIn,
-    ThreatIntelLookupIn, URLIn, VerifyEmailIn, VerifyEmailRequestIn,
+    AdminUserPatch, AssistantIn, EmailIn, LearningProgressIn, LoginIn, LogoutIn,
+    MfaCodeIn, MfaDisableIn, NetworkIn, PasswordResetConfirmIn,
+    PasswordResetRequestIn, RefreshIn, RegisterIn, ThreatIntelLookupIn, URLIn,
+    VerifyEmailIn, VerifyEmailRequestIn,
 )
 from .security import (
-    create_token, decode_token, generate_auth_token, generate_recovery_codes,
+    create_token, decode_token, decrypt_mfa_secret, encrypt_mfa_secret,
+    generate_auth_token, generate_recovery_codes, generate_refresh_token,
     generate_totp_secret, hash_auth_token, hash_password, hash_recovery_code,
-    verify_password, verify_totp,
+    hash_refresh_token, is_encrypted_mfa_secret, verify_password,
+    verify_password_and_update, verify_totp_step,
 )
 
 log = logging.getLogger("aegisnova")
@@ -41,12 +47,22 @@ LOCKOUT_MINUTES = 15
 
 # Rate limits are per-IP; behind a reverse proxy run uvicorn with
 # --proxy-headers --forwarded-allow-ips=<proxy> so buckets are per client,
-# and set REDIS_URL so limits are shared across workers.
+# and set REDIS_URL so limits are shared across workers. Without REDIS_URL
+# storage is per-process memory: correct for a single dev process, but each
+# worker gets its own buckets (admin health reports which is in use). If
+# Redis is configured but unreachable, slowapi falls back to in-memory
+# limits instead of failing every request — degraded, not disabled.
 limiter = Limiter(
     key_func=get_remote_address,
     storage_uri=settings.redis_url or "memory://",
     enabled=settings.rate_limit_enabled,
+    in_memory_fallback_enabled=bool(settings.redis_url),
 )
+if settings.environment == "production" and not settings.redis_url:
+    log.warning(
+        "REDIS_URL is not set: rate limits are per-process in-memory and are "
+        "NOT shared across workers. Set REDIS_URL for multi-worker deployments."
+    )
 app = FastAPI(
     title=settings.app_name,
     version="1.2.0",
@@ -153,6 +169,23 @@ def current_user(
     # and revoked token versions are rejected here.
     if not user or not user.is_active or payload.get("tv") != user.token_version:
         raise HTTPException(401, "Session no longer valid")
+    sid = payload.get("sid")
+    if sid:
+        # Access tokens bound to a refresh-session family die with it
+        # (per-session logout/revoke, refresh-reuse detection). Legacy
+        # tokens without sid rely on token_version alone until they expire.
+        active = (
+            db.query(RefreshSession.id)
+            .filter(
+                RefreshSession.family_id == sid,
+                RefreshSession.user_id == user.id,
+                RefreshSession.revoked_at.is_(None),
+                RefreshSession.expires_at > datetime.now(timezone.utc),
+            )
+            .first()
+        )
+        if not active:
+            raise HTTPException(401, "Session no longer valid")
     return user
 
 
@@ -210,12 +243,22 @@ def _consume_auth_token(db: Session, token: str, purpose: str) -> User | None:
                 AuthToken.purpose == purpose, AuthToken.used_at.is_(None))
         .first()
     )
-    if not row or (_aware(row.expires_at) or datetime.now(timezone.utc)) <= datetime.now(timezone.utc):
+    now = datetime.now(timezone.utc)
+    if not row or (_aware(row.expires_at) or now) <= now:
         return None
     user = db.get(User, row.user_id)
     if not user or not user.is_active:
         return None
-    row.used_at = datetime.now(timezone.utc)
+    # Atomic claim: two concurrent redemptions of the same link cannot both
+    # succeed — only the UPDATE that flips used_at from NULL wins.
+    claimed = (
+        db.query(AuthToken)
+        .filter(AuthToken.id == row.id, AuthToken.used_at.is_(None))
+        .update({"used_at": now}, synchronize_session=False)
+    )
+    if claimed != 1:
+        return None
+    db.expire(row)
     return user
 
 
@@ -239,25 +282,105 @@ def _send_token_email(user: User, purpose: str, token: str) -> None:
 
 
 def _check_mfa_code(db: Session, user: User, code: str | None) -> bool:
-    """TOTP or single-use recovery code. Recovery codes are consumed."""
+    """TOTP or single-use recovery code. Recovery codes are consumed.
+
+    TOTP codes are single-use too: the accepted time-step is persisted and
+    any code at or before it is a replay. A legacy plaintext secret is
+    re-encrypted after its first successful use."""
     if not code:
         return False
-    if verify_totp(user.mfa_secret, code):
+    secret = decrypt_mfa_secret(user.mfa_secret)
+    step = verify_totp_step(secret, code)
+    if step is not None:
+        if step <= (user.mfa_last_timestep or 0):
+            return False  # replay of an already-accepted code
+        user.mfa_last_timestep = step
+        if secret and not is_encrypted_mfa_secret(user.mfa_secret):
+            user.mfa_secret = encrypt_mfa_secret(secret)
         return True
     try:
         hashes = json.loads(user.mfa_recovery_hashes or "[]")
     except ValueError:
         hashes = []
     digest = hash_recovery_code(code)
-    if digest in hashes:
-        hashes.remove(digest)
+    # Constant-time comparison per stored hash (they are hashes of random
+    # codes, but there is no reason to leak match position via timing).
+    matched = next((h for h in hashes if hmac.compare_digest(h, digest)), None)
+    if matched is not None:
+        hashes.remove(matched)
         user.mfa_recovery_hashes = json.dumps(hashes)
         return True
     return False
 
 
-def _auth_out(user: User) -> dict:
-    return {"access_token": create_token(user), "token_type": "bearer", "user": _user_out(user)}
+def _revoke_refresh_sessions(
+    db: Session, user_id: int, *, family_id: str | None = None,
+    except_family_id: str | None = None,
+) -> int:
+    """Revoke active refresh rows (all, one family, or all-but-one)."""
+    now = datetime.now(timezone.utc)
+    query = db.query(RefreshSession).filter(
+        RefreshSession.user_id == user_id, RefreshSession.revoked_at.is_(None)
+    )
+    if family_id:
+        query = query.filter(RefreshSession.family_id == family_id)
+    if except_family_id:
+        query = query.filter(RefreshSession.family_id != except_family_id)
+    return query.update({"revoked_at": now}, synchronize_session=False)
+
+
+def _issue_session(
+    db: Session, user: User, request: Request | None,
+    *, family_id: str | None = None, expires_at: datetime | None = None,
+) -> tuple[str, RefreshSession]:
+    """Create a refresh-session row; returns (plaintext token, row)."""
+    now = datetime.now(timezone.utc)
+    token = generate_refresh_token()
+    row = RefreshSession(
+        user_id=user.id,
+        family_id=family_id or str(uuid.uuid4()),
+        token_hash=hash_refresh_token(token),
+        user_agent=(request.headers.get("user-agent", "")[:300] if request else ""),
+        ip_address=((request.client.host if request and request.client else "")[:64]),
+        created_at=now,
+        last_used_at=now,
+        expires_at=expires_at or (now + timedelta(days=settings.refresh_token_days)),
+    )
+    db.add(row)
+    db.flush()
+    return token, row
+
+
+def _auth_out(db: Session, user: User, request: Request | None = None,
+              session: RefreshSession | None = None,
+              refresh_token: str | None = None) -> dict:
+    """Access + refresh token pair. Creates a new session family unless an
+    existing (rotated) session row/token are passed in. Caller commits."""
+    if session is None:
+        refresh_token, session = _issue_session(db, user, request)
+    return {
+        "access_token": create_token(user, session_id=session.family_id),
+        "refresh_token": refresh_token,
+        "token_type": "bearer",
+        "expires_in": settings.access_token_minutes * 60,
+        "refresh_expires_at": _aware(session.expires_at).isoformat()
+        if session.expires_at else None,
+        "user": _user_out(user),
+    }
+
+
+def _record_failed_login(db: Session, user: User, now: datetime, detail: str) -> None:
+    """Count a failed password *or MFA* attempt toward account lockout.
+
+    failed_logins is deliberately not reset when the lock engages: after
+    the lock expires, one more failure re-locks immediately instead of
+    granting a fresh batch of guesses. A successful login resets it."""
+    _audit(db, user.id, "auth.login_failed", f"user:{user.id}", detail)
+    user.failed_logins = (user.failed_logins or 0) + 1
+    if user.failed_logins >= MAX_FAILED_LOGINS:
+        user.locked_until = now + timedelta(minutes=LOCKOUT_MINUTES)
+        _audit(db, user.id, "auth.lockout", f"user:{user.id}",
+               f"Locked for {LOCKOUT_MINUTES} minutes after repeated failures")
 
 
 def scan_out(scan: Scan) -> dict:
@@ -318,7 +441,8 @@ def register(request: Request, payload: RegisterIn, db: Session = Depends(get_db
         body = {"status": "verification_required", "user": _user_out(user),
                 "message": "Check your email to verify your account before signing in."}
     else:
-        body = _auth_out(user)
+        body = _auth_out(db, user, request)
+        db.commit()
     if settings.environment == "development":
         # Local testing only; never present in production.
         body["dev_verification_token"] = verify_token
@@ -336,18 +460,17 @@ def login(request: Request, payload: LoginIn, db: Session = Depends(get_db)):
             locked_until = locked_until.replace(tzinfo=timezone.utc)
         if locked_until > now:
             raise HTTPException(429, "Too many failed attempts; try again later")
-    # verify_password runs a dummy Argon2 check for unknown emails so the
-    # response time does not reveal whether the account exists.
-    if not verify_password(payload.password, user.password_hash if user else None):
-        _audit(db, user.id if user else None, "auth.login_failed",
-               f"user:{user.id}" if user else "unknown", "Incorrect email or password")
+    # verify_password_and_update runs a dummy Argon2 check for unknown
+    # emails so the response time does not reveal whether the account exists.
+    password_ok, upgraded_hash = verify_password_and_update(
+        payload.password, user.password_hash if user else None
+    )
+    if not password_ok:
         if user:
-            user.failed_logins = (user.failed_logins or 0) + 1
-            if user.failed_logins >= MAX_FAILED_LOGINS:
-                user.locked_until = now + timedelta(minutes=LOCKOUT_MINUTES)
-                user.failed_logins = 0
-                _audit(db, user.id, "auth.lockout", f"user:{user.id}",
-                       f"Locked for {LOCKOUT_MINUTES} minutes after repeated failures")
+            _record_failed_login(db, user, now, "Incorrect email or password")
+        else:
+            _audit(db, None, "auth.login_failed", "unknown",
+                   "Incorrect email or password")
         db.commit()
         raise HTTPException(401, "Incorrect email or password")
     if not user.is_active:
@@ -358,23 +481,113 @@ def login(request: Request, payload: LoginIn, db: Session = Depends(get_db)):
         if not payload.mfa_code:
             raise HTTPException(401, "mfa_required")
         if not _check_mfa_code(db, user, payload.mfa_code):
-            _audit(db, user.id, "auth.login_failed", f"user:{user.id}", "Invalid MFA code")
+            # MFA guesses count toward lockout exactly like password guesses;
+            # otherwise a stolen password allows unlimited TOTP brute force
+            # up to the per-IP rate limit.
+            _record_failed_login(db, user, now, "Invalid MFA code")
             db.commit()
             raise HTTPException(401, "Invalid MFA code")
+    if upgraded_hash:
+        user.password_hash = upgraded_hash  # Argon2 parameter upgrade
     user.failed_logins = 0
     user.locked_until = None
     user.last_login_at = now
+    body = _auth_out(db, user, request)
     db.commit()
-    return _auth_out(user)
+    return body
+
+
+@app.post("/api/auth/refresh")
+@limiter.limit("10/minute")
+def refresh(request: Request, payload: RefreshIn, db: Session = Depends(get_db)):
+    """Rotate a refresh token: the presented token is revoked and a new
+    access+refresh pair in the same session family is issued.
+
+    Presenting an already-rotated token means it was copied (the legitimate
+    client holds the replacement), so the whole family is revoked and the
+    user must sign in again. Family expiry is absolute from sign-in."""
+    now = datetime.now(timezone.utc)
+    row = (
+        db.query(RefreshSession)
+        .filter(RefreshSession.token_hash == hash_refresh_token(payload.refresh_token))
+        .first()
+    )
+    if not row:
+        raise HTTPException(401, "Invalid or expired session")
+    if row.revoked_at is not None:
+        if row.replaced_by_id is not None:
+            _revoke_refresh_sessions(db, row.user_id, family_id=row.family_id)
+            _audit(db, row.user_id, "auth.refresh_reuse", f"user:{row.user_id}",
+                   "Rotated refresh token presented again; session family revoked")
+            db.commit()
+        raise HTTPException(401, "Invalid or expired session")
+    if (_aware(row.expires_at) or now) <= now:
+        raise HTTPException(401, "Invalid or expired session")
+    user = db.get(User, row.user_id)
+    if not user or not user.is_active:
+        _revoke_refresh_sessions(db, row.user_id, family_id=row.family_id)
+        db.commit()
+        raise HTTPException(401, "Invalid or expired session")
+    if settings.require_email_verification and not user.is_verified:
+        raise HTTPException(403, "email_not_verified")
+    # Atomic claim so two concurrent refreshes of one token cannot both win;
+    # the loser is indistinguishable from reuse and revokes the family.
+    claimed = (
+        db.query(RefreshSession)
+        .filter(RefreshSession.id == row.id, RefreshSession.revoked_at.is_(None))
+        .update({"revoked_at": now, "last_used_at": now}, synchronize_session=False)
+    )
+    if claimed != 1:
+        db.rollback()
+        _revoke_refresh_sessions(db, row.user_id, family_id=row.family_id)
+        _audit(db, row.user_id, "auth.refresh_reuse", f"user:{row.user_id}",
+               "Concurrent refresh-token reuse; session family revoked")
+        db.commit()
+        raise HTTPException(401, "Invalid or expired session")
+    new_token, new_row = _issue_session(
+        db, user, request, family_id=row.family_id, expires_at=_aware(row.expires_at)
+    )
+    db.query(RefreshSession).filter(RefreshSession.id == row.id).update(
+        {"replaced_by_id": new_row.id}, synchronize_session=False
+    )
+    body = _auth_out(db, user, request, session=new_row, refresh_token=new_token)
+    db.commit()
+    return body
 
 
 @app.post("/api/auth/logout")
-def logout(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    """Revoke every token issued so far for this account (all sessions)."""
+def logout(payload: LogoutIn | None = None,
+           user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Sign out.
+
+    With ``{"refresh_token": ...}`` only that session family is revoked —
+    its access tokens die via the sid check, other sessions stay signed in.
+    With no body, the historical semantics are preserved for existing
+    clients: every session is revoked (token_version bump + all refresh
+    families)."""
+    if payload and payload.refresh_token:
+        row = (
+            db.query(RefreshSession)
+            .filter(
+                RefreshSession.token_hash == hash_refresh_token(payload.refresh_token),
+                RefreshSession.user_id == user.id,
+            )
+            .first()
+        )
+        if row:
+            _revoke_refresh_sessions(db, user.id, family_id=row.family_id)
+            _audit(db, user.id, "auth.logout", f"user:{user.id}",
+                   "Single session revoked")
+            db.commit()
+            return {"status": "ok", "scope": "session"}
+        # Unknown/other-account refresh token: fall through to revoke-all
+        # rather than silently leaving sessions alive on a sign-out request.
     user.token_version = (user.token_version or 0) + 1
-    _audit(db, user.id, "auth.logout", f"user:{user.id}", "Token version bumped")
+    _revoke_refresh_sessions(db, user.id)
+    _audit(db, user.id, "auth.logout", f"user:{user.id}",
+           "All sessions revoked (token version bumped)")
     db.commit()
-    return {"status": "ok"}
+    return {"status": "ok", "scope": "all"}
 
 
 @app.get("/api/auth/me")
@@ -416,7 +629,12 @@ def password_reset_confirm(request: Request, payload: PasswordResetConfirmIn,
         db.rollback()
         raise HTTPException(400, "Reset link is invalid or has expired")
     user.password_hash = hash_password(payload.new_password)
-    user.token_version = (user.token_version or 0) + 1  # revoke all sessions
+    user.token_version = (user.token_version or 0) + 1  # revoke all access tokens
+    _revoke_refresh_sessions(db, user.id)  # ...and every refresh family
+    # Any other outstanding reset/verify links die with the password change.
+    db.query(AuthToken).filter(
+        AuthToken.user_id == user.id, AuthToken.used_at.is_(None)
+    ).update({"used_at": datetime.now(timezone.utc)}, synchronize_session=False)
     user.failed_logins = 0
     user.locked_until = None
     _audit(db, user.id, "auth.password_reset", f"user:{user.id}", "Sessions revoked")
@@ -468,7 +686,7 @@ def mfa_setup(request: Request, user: User = Depends(current_user),
     if user.mfa_enabled:
         raise HTTPException(400, "MFA is already enabled; disable it before setting up again")
     secret = generate_totp_secret()
-    user.mfa_pending_secret = secret
+    user.mfa_pending_secret = encrypt_mfa_secret(secret)
     db.commit()
     label = f"AegisNova:{user.email}"
     otpauth = (
@@ -482,16 +700,26 @@ def mfa_setup(request: Request, user: User = Depends(current_user),
 @app.post("/api/auth/mfa/enable")
 @limiter.limit("10/minute")
 def mfa_enable(request: Request, payload: MfaCodeIn,
+               creds: HTTPAuthorizationCredentials | None = Depends(bearer),
                user: User = Depends(current_user), db: Session = Depends(get_db)):
     if user.mfa_enabled:
         raise HTTPException(400, "MFA is already enabled")
     if not user.mfa_pending_secret:
         raise HTTPException(400, "Start MFA setup first")
-    if not verify_totp(user.mfa_pending_secret, payload.code):
+    pending = decrypt_mfa_secret(user.mfa_pending_secret)
+    step = verify_totp_step(pending, payload.code)
+    if step is None:
         raise HTTPException(400, "Invalid MFA code")
-    user.mfa_secret = user.mfa_pending_secret
+    # Store encrypted (also upgrades a legacy plaintext pending secret) and
+    # burn the enabling code so it cannot be replayed at first MFA login.
+    user.mfa_secret = encrypt_mfa_secret(pending)
     user.mfa_pending_secret = None
+    user.mfa_last_timestep = step
     user.mfa_enabled = True
+    # Sessions opened before MFA existed must re-authenticate with it;
+    # the current session (which just proved possession) stays.
+    current_sid = decode_token(creds.credentials).get("sid") if creds else None
+    _revoke_refresh_sessions(db, user.id, except_family_id=current_sid)
     recovery = generate_recovery_codes()
     user.mfa_recovery_hashes = json.dumps([hash_recovery_code(c) for c in recovery])
     _audit(db, user.id, "auth.mfa_enabled", f"user:{user.id}")
@@ -503,6 +731,7 @@ def mfa_enable(request: Request, payload: MfaCodeIn,
 @app.post("/api/auth/mfa/disable")
 @limiter.limit("10/minute")
 def mfa_disable(request: Request, payload: MfaDisableIn,
+                creds: HTTPAuthorizationCredentials | None = Depends(bearer),
                 user: User = Depends(current_user), db: Session = Depends(get_db)):
     if not user.mfa_enabled:
         raise HTTPException(400, "MFA is not enabled")
@@ -514,7 +743,10 @@ def mfa_disable(request: Request, payload: MfaDisableIn,
     user.mfa_enabled = False
     user.mfa_secret = None
     user.mfa_pending_secret = None
+    user.mfa_last_timestep = 0
     user.mfa_recovery_hashes = "[]"
+    current_sid = decode_token(creds.credentials).get("sid") if creds else None
+    _revoke_refresh_sessions(db, user.id, except_family_id=current_sid)
     _audit(db, user.id, "auth.mfa_disabled", f"user:{user.id}")
     db.commit()
     return {"status": "ok", "mfa_enabled": False}
@@ -522,27 +754,68 @@ def mfa_disable(request: Request, payload: MfaDisableIn,
 
 @app.get("/api/auth/sessions")
 def sessions(creds: HTTPAuthorizationCredentials | None = Depends(bearer),
-             user: User = Depends(current_user)):
-    """Sessions are stateless JWTs; only the current one can be described.
-    Revoking bumps token_version, which invalidates every issued token."""
+             user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """List the account's live sign-in sessions (refresh-token families).
+
+    Only active, unexpired families are shown; ``current`` marks the family
+    this access token belongs to. Legacy access tokens without a sid have
+    no current family."""
     payload = decode_token(creds.credentials) if creds else {}
+    current_sid = payload.get("sid")
+    now = datetime.now(timezone.utc)
+    rows = (
+        db.query(RefreshSession)
+        .filter(
+            RefreshSession.user_id == user.id,
+            RefreshSession.revoked_at.is_(None),
+            RefreshSession.expires_at > now,
+        )
+        .order_by(RefreshSession.created_at.desc(), RefreshSession.id.desc())
+        .all()
+    )
+    listed = [{
+        "id": row.family_id,
+        "current": row.family_id == current_sid,
+        "user_agent": row.user_agent,
+        "ip_address": row.ip_address,
+        "created_at": _aware(row.created_at).isoformat() if row.created_at else None,
+        "last_used_at": _aware(row.last_used_at).isoformat() if row.last_used_at else None,
+        "expires_at": _aware(row.expires_at).isoformat() if row.expires_at else None,
+    } for row in rows]
+    listed.sort(key=lambda item: not item["current"])  # current first
     return {
         "token_version": user.token_version,
-        "sessions": [{
-            "current": True,
-            "jti": payload.get("jti"),
-            "issued_at": payload.get("iat"),
-            "expires_at": payload.get("exp"),
-        }],
-        "note": "Stateless JWT sessions are not stored server-side; revoke-all "
-                "invalidates every token issued so far, including this one.",
+        "sessions": listed,
+        "note": "Each session is a refresh-token family; revoking one also "
+                "invalidates its access tokens. revoke-all signs out everywhere.",
     }
+
+
+@app.delete("/api/auth/sessions/{family_id}")
+def revoke_session(family_id: str, user: User = Depends(current_user),
+                   db: Session = Depends(get_db)):
+    """Revoke one of the caller's sessions. Other accounts' families 404."""
+    exists = (
+        db.query(RefreshSession.id)
+        .filter(RefreshSession.family_id == family_id,
+                RefreshSession.user_id == user.id)
+        .first()
+    )
+    if not exists:
+        raise HTTPException(404, "Session not found")
+    _revoke_refresh_sessions(db, user.id, family_id=family_id)
+    _audit(db, user.id, "auth.session_revoked", f"user:{user.id}",
+           "Single session revoked from session list")
+    db.commit()
+    return {"status": "ok"}
 
 
 @app.post("/api/auth/sessions/revoke-all")
 def revoke_all_sessions(user: User = Depends(current_user), db: Session = Depends(get_db)):
     user.token_version = (user.token_version or 0) + 1
-    _audit(db, user.id, "auth.sessions_revoked", f"user:{user.id}", "Token version bumped")
+    _revoke_refresh_sessions(db, user.id)
+    _audit(db, user.id, "auth.sessions_revoked", f"user:{user.id}",
+           "All sessions revoked (token version bumped)")
     db.commit()
     return {"status": "ok", "token_version": user.token_version}
 
@@ -669,7 +942,13 @@ def scan_network(request: Request, payload: NetworkIn, user: User = Depends(curr
 @app.post("/api/scans/file")
 @limiter.limit("10/minute")
 async def scan_file(request: Request, file: UploadFile = File(...),
+                    check_reputation: bool = Form(False),
                     user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Analyse an uploaded file in memory (never stored/executed).
+
+    Hash reputation is opt-in consent: only when the client explicitly
+    sends check_reputation=true is the SHA-256 hash (never the file
+    itself, never its name) sent to configured threat-intel providers."""
     if not file.filename or len(file.filename) > 200:
         raise HTTPException(400, "Invalid filename")
     # Chunked read with a hard cap; the file is never written to disk.
@@ -687,7 +966,24 @@ async def scan_file(request: Request, file: UploadFile = File(...),
     if not data:
         raise HTTPException(400, "Empty file")
     safe_name = file.filename.replace("\\", "/").split("/")[-1]
-    return save_scan(db, user, analyzers.file_analysis(data, safe_name))
+    result = analyzers.file_analysis(data, safe_name)
+    if check_reputation:
+        reputation = threat_intel.lookup("hash", result["metadata"]["sha256"])
+        result["metadata"]["hash_reputation"] = {
+            "checked": True,
+            "opt_in_required": True,
+            "consent": "explicit check_reputation=true; only the SHA-256 "
+                       "hash was sent, never the file",
+            "verdict": reputation["verdict"],
+            "available": reputation["available"],
+            "providers": reputation["providers"],
+            "checked_at": reputation["checked_at"],
+        }
+        for provider in reputation["providers"]:
+            db.add(ThreatIntelCheck(provider=provider["provider"], kind="hash",
+                                    status=provider["status"]))
+        db.commit()
+    return save_scan(db, user, result)
 
 
 @app.get("/api/scans")
@@ -796,14 +1092,25 @@ def threat_intel_status(user: User = Depends(current_user), db: Session = Depend
             .order_by(ThreatIntelCheck.checked_at.desc(), ThreatIntelCheck.id.desc())
             .first()
         )
+        info = threat_intel.PROVIDER_INFO[name]
         providers[name] = {
             "configured": configured[name],
+            # "available" means configured; providers are not probed here
+            # (probing would burn quota and could not prove a key works
+            # without spending a lookup). Real per-lookup status/errors
+            # come back from POST /api/threat-intel/lookup.
             "available": configured[name],
+            "status": "configured" if configured[name] else "unavailable",
+            "source": info["source"],
+            "attribution": info["attribution"],
+            "env_var": info["env_var"],
             "last_checked_at": last.checked_at.isoformat() if last and last.checked_at else None,
             "last_status": last.status if last else None,
         }
     return {"providers": providers,
-            "note": "Unconfigured providers are unavailable; set their API key env vars to enable."}
+            "note": "Unconfigured providers are unavailable; set their API key env vars "
+                    "on the backend to enable. Status is configuration only — providers "
+                    "are not probed and no indicator is sent by this endpoint."}
 
 
 @app.post("/api/threat-intel/lookup")
@@ -900,7 +1207,15 @@ def admin_health(admin: User = Depends(admin_user), db: Session = Depends(get_db
     )
     return {
         "status": "ok" if db_ok else "degraded",
-        "database": {"ok": db_ok},
+        # Dialect/storage labels only — never connection strings or secrets.
+        # "memory" rate limiting is per-process (not shared across workers);
+        # "redis" is shared, with in-memory fallback if Redis is unreachable.
+        "database": {"ok": db_ok, "dialect": db.bind.dialect.name if db.bind else "unknown"},
+        "rate_limit": {
+            "enabled": settings.rate_limit_enabled,
+            "storage": settings.rate_limit_storage,
+            "shared_across_workers": settings.rate_limit_storage == "redis",
+        },
         "environment": settings.environment,
         "providers_configured": settings.provider_status,
         "counts": {
@@ -959,7 +1274,13 @@ def admin_update_user(user_id: int, payload: AdminUserPatch,
         raise HTTPException(404, "User not found")
     if target.id == admin.id and (payload.is_active is False or payload.role == "user"):
         raise HTTPException(400, "You cannot disable or demote yourself")
-    admin_count = db.query(User).filter(User.role == "admin", User.is_active.is_(True)).count()
+    # On PostgreSQL, lock the active-admin rows so two concurrent demotions
+    # cannot both pass the last-admin check. SQLite serializes writers.
+    admin_query = db.query(User).filter(User.role == "admin", User.is_active.is_(True))
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        admin_count = len(admin_query.with_for_update().all())
+    else:
+        admin_count = admin_query.count()
     if target.role == "admin" and target.is_active and admin_count <= 1 and (
         payload.role == "user" or payload.is_active is False
     ):
@@ -977,6 +1298,9 @@ def admin_update_user(user_id: int, payload: AdminUserPatch,
         target.token_version = (target.token_version or 0) + 1
         changes.append(f"role={payload.role}")
     if changes:
+        # Disable/role change kills refresh families too, not just access
+        # tokens, so a demoted/disabled account cannot mint new sessions.
+        _revoke_refresh_sessions(db, target.id)
         _audit(db, admin.id, "admin.update_user", f"user:{target.id}", ", ".join(changes))
         db.commit()
         db.refresh(target)

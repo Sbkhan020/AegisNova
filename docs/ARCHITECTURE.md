@@ -3,9 +3,8 @@
 AegisNova is a small full-stack application: a React single-page dashboard
 talking JSON over HTTP to a FastAPI backend backed by SQLAlchemy
 (SQLite locally, PostgreSQL in production). Analysis is **passive and
-offline by design** in round 1; round 2 adds optional, explicitly
-configured integrations (SMTP, threat intel, AI assistant mode) that are
-off unless their keys are set. See
+offline by design**; optional, explicitly configured integrations
+(SMTP, threat intel, AI assistant mode) are off unless their keys are set. See
 [AUDIT-2026-12-25.md](AUDIT-2026-12-25.md) for an honest assessment of
 strengths and debt, and [API.md](API.md) for the endpoint contract.
 
@@ -19,7 +18,7 @@ strengths and debt, and [API.md](API.md) for the endpoint contract.
 │  build served by any host    │                   └───────┬──────────────┬───────┘
 └──────────────────────────────┘                           │              │
                                               SQLAlchemy   │              │ optional,
-                                                           ▼              ▼ round 2,
+                                                           ▼              ▼ optional,
                                               ┌──────────────────┐  ┌──────────────────┐
                                               │ SQLite (dev) /   │  │ SMTP · Threat-   │
                                               │ PostgreSQL (prod)│  │ intel · AI APIs  │
@@ -32,8 +31,8 @@ strengths and debt, and [API.md](API.md) for the endpoint contract.
                                               └──────────────────┘
 ```
 
-Round-1 backend code makes **no outbound network calls**. Any round-2
-outbound call must be behind explicit configuration, time-bounded, and
+Analyzers make **no outbound network calls**. Every outbound call
+(SMTP, threat intel, AI) is behind explicit configuration, time-bounded, and
 documented as sending data to a third party (see
 [SECURITY.md](../SECURITY.md)).
 
@@ -41,7 +40,9 @@ documented as sending data to a third party (see
 
 | File | Role |
 |---|---|
-| `frontend/src/App.tsx` | Entire UI: auth screens, dashboard, 4 analyzers, history/report, Learning Center (4 static lessons + quizzes), Nova Assistant panel, Admin Panel. Page switching is local state (no router). |
+| `frontend/src/App.tsx` | Entire UI: homepage/login/register/verify/reset, dashboard, 4 analyzers, threat intel, history/report, Learning Center, Nova Assistant, profile, settings (MFA/sessions), notifications, Admin Panel. Page switching is local state (no router); responsive with a mobile “More” menu. Brand: `#05080F` background, `#00FF88` accent. |
+| `frontend/src/lib.ts` | Pure helpers (count/trend normalisation, redaction, formatting) shared by UI and tests. |
+| `frontend/src/lib.test.ts` | Unit tests (Node built-in runner; `npm test`). |
 | `frontend/src/api.ts` | Fetch wrapper. Base URL from `VITE_API_URL` (default `http://127.0.0.1:8000`). JWT held in a module variable (browser memory only — a refresh logs you out). |
 | `frontend/src/style.css` | All styling (dark dashboard theme). |
 | `frontend/src/main.tsx` | React entry point. |
@@ -49,15 +50,14 @@ documented as sending data to a third party (see
 
 Notes / known limitations:
 
-- The in-UI assistant currently answers locally with its own rules and
-  does **not** call `POST /api/assistant`; round 2 should unify this so
-  the reported assistant `mode` is truthful (see [API.md](API.md)).
-- Learning progress is currently `localStorage`-only; the round-2
-  learning-progress API moves it server-side.
-- Report JSON export is currently generated client-side from the loaded
-  report; round 2 adds server-side JSON/PDF report endpoints.
-- Build: `npm run build` = `tsc -b && vite build` (type-check is part of
-  the build; there is no separate frontend lint/test step yet).
+- The in-UI assistant calls `POST /api/assistant` and labels each reply
+  from the returned `mode` (`ai` + provider, or rule-based `fallback`);
+  if the server is unreachable it answers with clearly-labelled local
+  rules. Learning progress syncs server-side with a browser cache
+  fallback. Reports download server-side as JSON/PDF (plus a local JSON
+  export of the loaded report).
+- Checks: `npm run lint` (strict tsc incl. unused checks; no ESLint yet),
+  `npm test` (unit tests for `lib.ts`), `npm run build` (`tsc -b && vite build`).
 
 ## Backend
 
@@ -87,10 +87,13 @@ Notes / known limitations:
 ### Data model
 
 - **users** — id, unique email, name, Argon2 `password_hash`, `role`
-  (`user`/`admin`), `is_active`, `token_version` (session revocation),
-  `failed_logins`, `locked_until`, `last_login_at`, `created_at`.
-  Round 2 adds fields/tables for password-reset tokens and MFA secrets —
-  these must be hashed/encrypted at rest, single-use, and expiring.
+  (`user`/`admin`), `is_active`, `is_verified`, `token_version` (session
+  revocation), `failed_logins`, `locked_until`, `last_login_at`,
+  `created_at`, MFA fields (secret, pending secret, hashed recovery codes).
+- **auth_tokens** — hashed, single-use, expiring password-reset /
+  email-verification tokens. **learning_progress** — per-user lesson
+  completion/score. **threat_intel_checks** — provider check metadata
+  (never the indicator).
 - **scans** — id, `user_id` FK (cascade delete), `scan_type`, `subject`
   (redacted for URLs), `risk`, `score`, `findings_json`, `created_at`;
   indexes on `(user_id, created_at|risk|type)`.
@@ -128,11 +131,12 @@ recommended next step before further schema changes (see
 
 ## Testing & CI
 
-- Backend: pytest (41 tests at audit time) — analyzer rules, auth flows,
+- Backend: pytest — analyzer rules, auth flows (incl. reset/verify/MFA),
   lockout, IDOR, pagination/dashboard, admin guards, schema upgrade.
-- Frontend: production build incl. `tsc` type-check. No unit/E2E tests yet.
+- Frontend: unit tests for pure helpers (`npm test`), strict-tsc lint,
+  production build. No component/E2E tests yet.
 - CI (`.github/workflows/ci.yml`): backend lint (ruff) + tests, frontend
-  build, and a dependency-audit job (`pip-audit`,
+  lint + tests + build, and a dependency-audit job (`pip-audit`,
   `npm audit --audit-level=high`, advisory/non-blocking until the
   baseline is triaged). Dependabot watches pip, npm, and GitHub Actions.
 

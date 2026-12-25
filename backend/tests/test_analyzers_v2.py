@@ -57,7 +57,8 @@ class UrlV2Tests(unittest.TestCase):
     def test_response_shape(self):
         result = url_analysis("https://example.com/")
         self.assertEqual(
-            set(result), {"type", "subject", "score", "risk", "findings", "summary", "metadata"}
+            set(result), {"type", "subject", "score", "risk", "findings",
+                             "finding_details", "summary", "metadata"}
         )
 
 

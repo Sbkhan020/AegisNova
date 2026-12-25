@@ -75,12 +75,15 @@ only with a documented privacy decision.
 - **Production: PostgreSQL** (SQLite is rejected when
   `ENVIRONMENT=production`). Create a dedicated DB user with rights only
   on the AegisNova database.
-- Schema: on startup `ensure_schema()` creates missing tables and adds a
-  fixed list of additive columns/indexes. There are **no Alembic
-  migrations yet** — upgrades that need renames/type changes/data
-  backfills require manual SQL and a backup first. Adopting Alembic is
-  the top operational recommendation (see
-  [AUDIT-2026-12-25.md](AUDIT-2026-12-25.md)).
+- Schema: run Alembic before starting a new release —
+  `cd backend && alembic upgrade head` (reads `DATABASE_URL`; `SECRET_KEY`
+  must be set as for the app). The baseline revision is idempotent, so it
+  also upgrades pre-Alembic installs in place without dropping data.
+  `ensure_schema()` still runs at startup as an additive safety net
+  (missing tables/columns/indexes), which keeps SQLite dev installs and
+  not-yet-migrated deployments working, but Alembic is authoritative —
+  especially on PostgreSQL. `postgres://`/`postgresql://` URLs from
+  managed providers are normalized to the installed psycopg 3 driver.
 - First admin: register in the UI, set `BOOTSTRAP_ADMIN_EMAIL` to that
   exact email, restart (promotes only if no admin exists), then
   **remove the variable and restart again**.
@@ -99,8 +102,8 @@ yet; if you add one, run as a non-root user and keep `.env` out of the
 image.
 
 Health checks: `GET /api/health` is a shallow liveness probe (does not
-touch the DB). Round 2 adds `GET /api/admin/health` (admin-only) for a
-deeper snapshot — do not expose it publicly.
+touch the DB). `GET /api/admin/health` (admin-only) gives a deeper
+snapshot (DB check, counts, failed logins) — do not expose it publicly.
 
 ## 5. Pre-launch checklist
 
@@ -155,9 +158,8 @@ pg_restore --dbname=aegisnova_restore aegisnova-YYYY-MM-DD.dump
 
 1. Read [CHANGELOG.md](../CHANGELOG.md); note schema/config changes.
 2. Back up the database and test the restore path.
-3. Deploy new code; `ensure_schema()` applies additive changes at
-   startup. For anything beyond additive columns, apply reviewed manual
-   SQL (until Alembic lands).
+3. Deploy new code; run `alembic upgrade head` in `backend/` before
+   starting it (`ensure_schema()` remains an additive startup safety net).
 4. Rebuild the frontend if `VITE_API_URL` or UI changed.
 5. Smoke-test: health, register/login, one scan of each type, report
    open/export, admin overview, password reset + MFA if enabled.
@@ -168,7 +170,8 @@ pg_restore --dbname=aegisnova_restore aegisnova-YYYY-MM-DD.dump
 ## 8. Known deployment limitations
 
 - No Docker/compose, Helm, or IaC in-repo yet.
-- No Alembic migrations, metrics/tracing, or structured JSON logs.
+- No metrics/tracing or structured JSON logs. Alembic baseline exists;
+  future schema changes need new revisions (autogenerate + review).
 - No built-in account deletion/data-export; handle erasure requests
   manually in the DB (delete user → scans cascade; audit log actor is
   set to NULL).

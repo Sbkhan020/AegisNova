@@ -8,4 +8,9 @@ pwdlib[argon2]>=0.2,<1.0
 PyJWT>=2.9,<3.0
 python-multipart>=0.0.9,<1.0
 email-validator>=2.2,<3.0
-slowapi[redis]>=0.1.9,<1.0
+slowapi>=0.1.9,<1.0
+# NOT slowapi[redis]: that extra pins redis-py <4, which imports distutils
+# and crashes on Python 3.12+ the moment REDIS_URL is set. limits (slowapi's
+# storage layer) works with modern redis-py, pinned explicitly here.
+redis>=5.0,<6.0
+cryptography>=42.0,<52.0
