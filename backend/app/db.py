@@ -39,6 +39,14 @@ _ADDED_USER_COLUMNS = {
     "failed_logins": ("INTEGER NOT NULL DEFAULT 0", "INTEGER NOT NULL DEFAULT 0"),
     "last_login_at": ("DATETIME", "TIMESTAMPTZ"),
     "locked_until": ("DATETIME", "TIMESTAMPTZ"),
+    # Round 2. Legacy accounts default to verified (1/TRUE) so enabling
+    # REQUIRE_EMAIL_VERIFICATION later does not lock out pre-existing users;
+    # new registrations explicitly start unverified via the ORM default.
+    "is_verified": ("BOOLEAN NOT NULL DEFAULT 1", "BOOLEAN NOT NULL DEFAULT TRUE"),
+    "mfa_enabled": ("BOOLEAN NOT NULL DEFAULT 0", "BOOLEAN NOT NULL DEFAULT FALSE"),
+    "mfa_secret": ("VARCHAR(64)", "VARCHAR(64)"),
+    "mfa_pending_secret": ("VARCHAR(64)", "VARCHAR(64)"),
+    "mfa_recovery_hashes": ("TEXT NOT NULL DEFAULT '[]'", "TEXT NOT NULL DEFAULT '[]'"),
 }
 
 _ADDED_INDEXES = (

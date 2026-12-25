@@ -58,6 +58,45 @@ class RegisterIn(_StrictModel):
 class LoginIn(_StrictModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=128)
+    # TOTP code or single-use recovery code; required only when MFA is on.
+    mfa_code: str | None = Field(default=None, max_length=32)
+
+
+def _reject_common(value: str) -> str:
+    if value.strip().lower() in _COMMON_PASSWORDS:
+        raise ValueError("Password is too common; choose a longer, unique passphrase")
+    return value
+
+
+class PasswordResetRequestIn(_StrictModel):
+    email: EmailStr
+
+
+class PasswordResetConfirmIn(_StrictModel):
+    token: str = Field(min_length=10, max_length=256)
+    new_password: str = Field(min_length=10, max_length=128)
+
+    @field_validator("new_password")
+    @classmethod
+    def _check(cls, value: str) -> str:
+        return _reject_common(value)
+
+
+class VerifyEmailIn(_StrictModel):
+    token: str = Field(min_length=10, max_length=256)
+
+
+class VerifyEmailRequestIn(_StrictModel):
+    email: EmailStr
+
+
+class MfaCodeIn(_StrictModel):
+    code: str = Field(min_length=6, max_length=32)
+
+
+class MfaDisableIn(_StrictModel):
+    password: str = Field(min_length=1, max_length=128)
+    code: str = Field(min_length=6, max_length=32)
 
 
 class URLIn(_StrictModel):
@@ -75,8 +114,27 @@ class NetworkIn(_StrictModel):
     scope: str = Field(min_length=3, max_length=100)
 
 
+class AssistantTurn(_StrictModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=1000)
+
+
 class AssistantIn(_StrictModel):
     message: str = Field(min_length=1, max_length=1000)
+    # Prior conversation turns, oldest first. Capped so a client cannot
+    # inflate the upstream AI request without bound.
+    history: list[AssistantTurn] = Field(default_factory=list, max_length=20)
+
+
+class ThreatIntelLookupIn(_StrictModel):
+    kind: Literal["domain", "url", "hash"]
+    value: str = Field(min_length=3, max_length=2048)
+
+
+class LearningProgressIn(_StrictModel):
+    lesson_slug: str = Field(min_length=1, max_length=80, pattern=r"^[a-z0-9][a-z0-9_-]*$")
+    completed: bool = False
+    score: int | None = Field(default=None, ge=0, le=100)
 
 
 class AdminUserPatch(_StrictModel):
@@ -91,3 +149,5 @@ class UserOut(BaseModel):
     name: str
     role: str
     is_active: bool = True
+    is_verified: bool = False
+    mfa_enabled: bool = False

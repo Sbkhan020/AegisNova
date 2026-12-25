@@ -33,6 +33,48 @@ class Settings(BaseSettings):
     # Set e.g. redis://localhost:6379/0 for shared limits across workers.
     redis_url: str = ""
     rate_limit_enabled: bool = True
+    # Public frontend base URL, used only to build links in outgoing email.
+    app_base_url: str = "http://localhost:5173"
+    # Nova AI (OpenAI-compatible). Empty AI_API_KEY = honest rule-based
+    # fallback; the assistant never claims to be AI without a real reply.
+    ai_provider: str = ""
+    ai_api_key: str = ""
+    ai_model: str = "gpt-4o-mini"
+    ai_base_url: str = "https://api.openai.com/v1"
+    ai_timeout_seconds: float = Field(default=15.0, ge=1, le=60)
+    # SMTP for password-reset / email-verification mail. Empty host = no mail
+    # is sent (development responses carry a dev-only token instead).
+    smtp_host: str = ""
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    # Only enforced when explicitly turned on, so existing accounts and
+    # deployments without SMTP are not locked out by an upgrade.
+    require_email_verification: bool = False
+    # Threat-intel providers; empty key = that provider reports unavailable.
+    virustotal_api_key: str = ""
+    urlhaus_auth_key: str = ""
+    phishtank_api_key: str = ""
+
+    @property
+    def ai_configured(self) -> bool:
+        return bool(self.ai_api_key.strip() and self.ai_model.strip() and self.ai_base_url.strip())
+
+    @property
+    def smtp_configured(self) -> bool:
+        return bool(self.smtp_host.strip() and (self.smtp_from.strip() or self.smtp_user.strip()))
+
+    @property
+    def provider_status(self) -> dict[str, bool]:
+        """Configured booleans only — never expose key material."""
+        return {
+            "ai": self.ai_configured,
+            "smtp": self.smtp_configured,
+            "virustotal": bool(self.virustotal_api_key.strip()),
+            "urlhaus": bool(self.urlhaus_auth_key.strip()),
+            "phishtank": bool(self.phishtank_api_key.strip()),
+        }
 
     @property
     def origins(self) -> list[str]:

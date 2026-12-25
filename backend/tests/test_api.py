@@ -255,7 +255,8 @@ class AssistantTests(unittest.TestCase):
             "/api/assistant", json={"message": "How do I spot a phishing email?"}, headers=headers
         )
         self.assertEqual(phishing.status_code, 200)
-        self.assertEqual(phishing.json()["mode"], "rule-based")
+        self.assertEqual(phishing.json()["mode"], "fallback")
+        self.assertIsNone(phishing.json()["provider"])
         self.assertEqual(phishing.json()["lesson_slug"], "phishing")
 
         fallback = client.post(

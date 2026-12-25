@@ -6,6 +6,10 @@ network tool validates scope syntax without sending packets. That keeps the
 SSRF / port-scan abuse surface at zero by design. If live fetching is ever
 added it needs a dedicated SSRF guard (resolve, reject non-global addresses,
 re-validate every redirect, cap time/size) — see SECURITY.md / backend review.
+Redirect-chain and TLS-certificate inspection are therefore deliberately NOT
+implemented: following a user URL (even with checks) is an SSRF surface this
+offline design avoids. Threat-intel lookups (app/threat_intel.py) send the
+indicator to fixed provider APIs instead of fetching it.
 """
 
 import hashlib
@@ -213,6 +217,31 @@ def email_analysis(content: str, headers: str = ""):
     elif worst_url_score >= 25:
         flags.append(("Email contains a suspicious link", 15))
 
+    # Attachment references in the body (filenames mentioned / pressure to
+    # open). Executable or double-extension names are the dangerous ones.
+    attachment_refs = sorted({
+        match.group(0)
+        for match in re.finditer(
+            r"\b[\w][\w .-]{0,60}?\.(?:exe|scr|bat|cmd|ps1|vbs|js|jar|msi|hta|lnk|"
+            r"docm|xlsm|pptm|zip|rar|7z|iso|img|pdf|docx?|xlsx?)\b",
+            content, re.I,
+        )
+    })[:10]
+    for ref in attachment_refs:
+        lowered = ref.lower()
+        parts = lowered.rsplit(".", 2)
+        if len(parts) == 3 and parts[1] in _DOCUMENT_EXTS and parts[2] in _EXECUTABLE_EXTS:
+            flags.append((f"Attachment reference '{ref}' hides an executable behind a document extension", 30))
+        elif lowered.rsplit(".", 1)[-1] in _EXECUTABLE_EXTS:
+            flags.append((f"Executable attachment referenced: {ref}", 25))
+        elif lowered.rsplit(".", 1)[-1] in {"docm", "xlsm", "pptm"}:
+            flags.append((f"Macro-enabled Office attachment referenced: {ref}", 25))
+
+    link_domains = sorted({
+        (urlsplit(url.rstrip(".,;")).hostname or "").lower()
+        for url in urls if urlsplit(url.rstrip(".,;")).hostname
+    })
+    sender_domain = ""
     headers_provided = bool(headers and headers.strip())
     if headers_provided:
         # Parse only. Authentication-Results is trusted as reported by the
@@ -224,10 +253,45 @@ def email_analysis(content: str, headers: str = ""):
                 flags.append((f"{mechanism.upper()} check failed (per Authentication-Results)", 25))
         display_name, from_address = parseaddr(message.get("From") or "")
         _, reply_to = parseaddr(message.get("Reply-To") or "")
+        _, return_path = parseaddr(message.get("Return-Path") or "")
         from_domain = from_address.rsplit("@", 1)[-1].lower() if "@" in from_address else ""
+        sender_domain = from_domain
         reply_domain = reply_to.rsplit("@", 1)[-1].lower() if "@" in reply_to else ""
+        return_domain = return_path.rsplit("@", 1)[-1].lower() if "@" in return_path else ""
         if reply_domain and from_domain and reply_domain != from_domain:
             flags.append(("Reply-To domain differs from sender domain", 20))
+        if return_domain and from_domain and return_domain != from_domain:
+            flags.append(("Return-Path domain differs from sender domain", 15))
+        message_id = (message.get("Message-ID") or "").strip().strip("<>")
+        if "@" in message_id and from_domain:
+            mid_domain = message_id.rsplit("@", 1)[-1].lower()
+            if mid_domain and mid_domain != from_domain and not mid_domain.endswith("." + from_domain):
+                flags.append(("Message-ID domain differs from sender domain", 10))
+        # Sender/link mismatch: links that leave the sender's domain entirely
+        # (subdomains of the sender domain are fine).
+        if from_domain and link_domains:
+            external = [
+                d for d in link_domains
+                if d != from_domain and not d.endswith("." + from_domain)
+            ]
+            if external:
+                flags.append((
+                    f"Link domain(s) {', '.join(external[:3])} do not match sender domain {from_domain}",
+                    15,
+                ))
+        # Attachment parts declared in pasted headers.
+        for header_name in ("Content-Disposition", "Content-Type"):
+            for value in message.get_all(header_name) or []:
+                name_match = re.search(r'filename\*?="?([^";]+)"?', value, re.I) or re.search(
+                    r'name="?([^";]+)"?', value, re.I)
+                if name_match and "attachment" in value.lower() or (
+                    name_match and header_name == "Content-Disposition"
+                ):
+                    ref = name_match.group(1).strip()
+                    if ref and ref not in attachment_refs:
+                        attachment_refs.append(ref)
+                    if ref.lower().rsplit(".", 1)[-1] in _EXECUTABLE_EXTS:
+                        flags.append((f"Executable attachment declared in headers: {ref}", 30))
         if display_name and "@" in display_name and display_name.strip().lower() != from_address.lower():
             flags.append(("Display name looks like a different email address", 20))
         elif display_name and from_domain:
@@ -255,6 +319,9 @@ def email_analysis(content: str, headers: str = ""):
             "urls_found": len(urls),
             "worst_url_score": worst_url_score,
             "headers_provided": headers_provided,
+            "sender_domain": sender_domain or None,
+            "link_domains": link_domains,
+            "attachment_refs": attachment_refs[:10],
         },
     )
 

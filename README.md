@@ -1,32 +1,89 @@
 # AegisNova — Cyber Defense Platform
 
-A lightweight, locally runnable full-stack cybersecurity awareness and defensive analysis platform. AegisNova helps you check suspicious URLs, phishing-style email text, file metadata, and authorized network scope — using safe, passive, heuristic analysis only.
+A lightweight, locally runnable full-stack cybersecurity awareness and
+defensive analysis platform. AegisNova helps you check suspicious URLs,
+phishing-style email text, file metadata, and authorized network scope —
+using safe, passive, heuristic analysis.
 
-> **Status:** Functional academic MVP. It is **not** a certified or production-hardened security product, and results are heuristic indicators — not a guarantee that a resource is safe or malicious.
+> **Status:** Functional academic MVP (round 1 complete; **round 2 in
+> progress** — see below). It is **not** a certified or
+> production-hardened security product, and results are heuristic
+> indicators — not a guarantee that a resource is safe or malicious.
+> An honest assessment of the codebase is in
+> [docs/AUDIT-2026-12-25.md](docs/AUDIT-2026-12-25.md).
 
 ## Features
 
-- **URL risk heuristics** — analyses the URL string only; it does **not** visit or fetch submitted URLs (SSRF-safe by design).
-- **Phishing email text analysis** — flags common phishing indicators in pasted text.
-- **File metadata + SHA-256 hashing** — files are streamed, never executed, saved, or uploaded to third parties.
-- **Authorized network scope validation** — validates CIDR/scope and gives a passive IP-range summary; **no port scanning or host probing**.
-- **Accounts & roles** — registration/login, Argon2 password hashing, signed JWT access tokens, role-based access (`user` / `admin`).
-- **Scan history, JSON reports, dashboard statistics**, and an admin user overview.
-- **Hardening basics** — security headers, CORS allowlist, request-size limits, input validation, login/scan rate limits.
-- **Rule-based "Nova" explanations** — transparent rules, no fake AI claims or invented evidence.
+**Analyzers (passive/offline by design)**
+
+- **URL risk heuristics** — analyses the URL string only; it does **not**
+  visit or fetch submitted URLs (SSRF-safe by design). Credentials,
+  fragments, and sensitive query values are redacted before storage.
+- **Phishing email text analysis** — flags common phishing indicators in
+  pasted text (including Roman Urdu lures), structurally analyses
+  embedded links, and can parse pasted headers (`Authentication-Results`
+  is reported as-is; DKIM/SPF/DMARC are not cryptographically verified).
+- **File metadata + SHA-256 hashing** — magic-byte type detection,
+  extension/content mismatch, double extensions, PDF JavaScript markers,
+  archive listing (never extracted), entropy. Files are processed in
+  memory, never executed, saved, or uploaded to third parties.
+- **Authorized network scope validation** — validates CIDR/scope and
+  gives a passive IP-range summary; **no port scanning or host probing**.
+
+**Platform**
+
+- **Accounts & roles** — registration/login, Argon2id password hashing,
+  signed JWT access tokens (30 min default), role-based access
+  (`user` / `admin`), login lockout, and session revocation on logout /
+  admin disable / role change.
+- **Dashboard, scan history, reports** — per-user statistics (by risk,
+  by type, last 30 days), owner-scoped history, JSON report download.
+- **Learning Center** — 4 static lessons (phishing, URL safety,
+  passwords & MFA, file safety) with quizzes.
+- **Nova Assistant** — rule-based explanations labelled
+  `mode="rule-based"`. No fake AI claims: it only explains configured
+  rules and your own scan history.
+- **Admin panel** — user/scan overview, role and active-account
+  management with last-admin/self-demotion guards, audit logging.
+- **Hardening basics** — security headers (CSP, HSTS in production),
+  CORS allowlist, trusted-host checks, request-size limits, strict input
+  validation, per-IP rate limits (Redis-backed when configured),
+  production config guards that refuse unsafe settings at startup.
+
+**Round 2 (in progress — contract in [docs/API.md](docs/API.md))**
+
+Password reset via SMTP, TOTP MFA with backup codes, optional
+threat-intel status/lookup (off without provider keys; the only feature
+that sends an indicator to a third party, and only on explicit lookup),
+server-side report export (JSON/PDF), server-side learning progress,
+admin health endpoint, and an assistant that reports its real mode
+(rule-based, or AI only when a provider is configured and actually
+answers). Until round 2 merges and is verified, treat these as planned,
+not live.
 
 ## Screenshots
 
 <!-- TODO (maintainer): add real screenshots here, e.g. docs/screenshots/dashboard.png
      Do not add stock/mock images presented as the real UI. -->
-_Screenshots coming soon — add real captures of the dashboard, URL analyzer, and report view under `docs/screenshots/` and link them here._
+_Screenshots coming soon — add real captures of the dashboard, URL analyzer, and report view under `docs/screenshots/` and link them here. No screenshots exist in the repo yet._
+
+## Tech stack
+
+| Layer | Technology |
+|---|---|
+| Frontend | React 18, TypeScript, Vite 5, lucide-react |
+| Backend | Python 3.10+, FastAPI, Uvicorn, Pydantic v2 |
+| Database | SQLAlchemy 2 — SQLite (dev default), PostgreSQL via `DATABASE_URL` (required in production) |
+| Auth | Argon2id (`pwdlib`), PyJWT (HS256) |
+| Rate limiting | slowapi — in-memory (dev) or Redis via `REDIS_URL` |
+| Tests / CI | pytest (backend), `tsc` + Vite build (frontend), ruff lint, pip-audit + npm audit (advisory), Dependabot |
 
 ## Architecture
 
 ```
 ┌─────────────────────────┐        HTTPS / JSON        ┌─────────────────────────┐
 │  Frontend               │  ───────────────────────▶  │  Backend                │
-│  React + TypeScript     │                            │  FastAPI (Python)       │
+│  React + TypeScript     │  Bearer JWT                │  FastAPI (Python)       │
 │  Vite dev server :5173  │  ◀───────────────────────  │  Uvicorn :8000          │
 └─────────────────────────┘                            └───────────┬─────────────┘
                                                                    │ SQLAlchemy ORM
@@ -35,11 +92,19 @@ _Screenshots coming soon — add real captures of the dashboard, URL analyzer, a
                                                        │  or PostgreSQL via      │
                                                        │  DATABASE_URL           │
                                                        └─────────────────────────┘
+        Optional (round 2, only if configured): SMTP · threat-intel · AI APIs · Redis
 ```
 
-- **Frontend** (`frontend/`): React 18 + TypeScript + Vite single-page dashboard. JWTs are held in browser memory (not `localStorage`).
-- **Backend** (`backend/app/`): FastAPI API — auth, models, schemas, and the passive analyzers (`analyzers.py`).
-- **Database**: SQLite by default for easy local setup; PostgreSQL supported through `DATABASE_URL`.
+- **Frontend** (`frontend/`): React + TypeScript + Vite SPA. JWTs are
+  held in browser memory (not `localStorage`), so a refresh logs you out.
+- **Backend** (`backend/app/`): FastAPI API — auth, models, schemas,
+  passive analyzers (`analyzers.py`), rule-based assistant
+  (`assistant.py`).
+- **Database**: SQLite by default for easy local setup; PostgreSQL
+  required in production.
+
+Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) ·
+[docs/API.md](docs/API.md) · [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 
 ## Requirements
 
@@ -47,7 +112,7 @@ _Screenshots coming soon — add real captures of the dashboard, URL analyzer, a
 - Node.js 20+
 - Windows, Linux, or macOS
 
-## Installation & Running Locally
+## Installation & running locally
 
 ### Backend
 
@@ -58,6 +123,8 @@ python -m venv .venv
 # Linux/macOS:          source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env   # Windows: Copy-Item .env.example .env
+# Edit .env: set SECRET_KEY to a long random value, e.g.
+#   python -c "import secrets; print(secrets.token_urlsafe(48))"
 uvicorn app.main:app --reload
 ```
 
@@ -69,81 +136,169 @@ npm install
 npm run dev
 ```
 
-Open <http://localhost:5173>. Interactive API docs: <http://127.0.0.1:8000/docs>
+Open <http://localhost:5173>. Interactive API docs:
+<http://127.0.0.1:8000/docs> (development only).
+
+To point the frontend at a different API origin, set `VITE_API_URL`
+before `npm run dev` / `npm run build` (default
+`http://127.0.0.1:8000`); it is baked in at build time.
 
 ### First admin account
 
 1. Register normally in the app.
 2. Stop the backend.
-3. In `backend/.env`, set `BOOTSTRAP_ADMIN_EMAIL` to the exact email you registered with.
-4. Start the backend again — that account is promoted to `admin` at startup.
-5. Remove `BOOTSTRAP_ADMIN_EMAIL` from `.env` and restart. **Never leave bootstrap enabled on a public deployment.**
+3. In `backend/.env`, set `BOOTSTRAP_ADMIN_EMAIL` to the exact email you
+   registered with.
+4. Start the backend again — that account is promoted to `admin` at
+   startup (only if no admin exists yet).
+5. Remove `BOOTSTRAP_ADMIN_EMAIL` from `.env` and restart. **Never leave
+   bootstrap enabled on a public deployment.**
 
 ## Configuration
 
-Backend settings are read from `backend/.env` (see `backend/app/config.py`):
+Backend settings are read from `backend/.env` (see
+`backend/app/config.py` and `backend/.env.example`). Never commit real
+secrets; use placeholders in examples only.
 
 | Variable | Default | Description |
 |---|---|---|
-| `SECRET_KEY` | _(required, ≥24 chars)_ | Signing secret for JWTs. Use a long random value; never commit it. |
-| `DATABASE_URL` | `sqlite:///./aegisnova.db` | SQLAlchemy database URL. For PostgreSQL, install a driver (e.g. `psycopg[binary]`) and set a PostgreSQL URL. |
-| `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated allowlist of frontend origins. |
-| `ACCESS_TOKEN_MINUTES` | `30` | JWT access-token lifetime in minutes. |
+| `SECRET_KEY` | _(required, ≥32 chars)_ | Signing secret for JWTs. Long random value; placeholder/weak values are rejected in production. |
+| `DATABASE_URL` | `sqlite:///./aegisnova.db` | SQLAlchemy URL. PostgreSQL example: `postgresql+psycopg://user:pass@host:5432/aegisnova`. SQLite is rejected in production. |
+| `ENVIRONMENT` | `development` | `development` or `production` (anything else fails startup). Production enables HSTS/trusted-host and disables API docs. |
+| `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated allowlist of frontend origins. Wildcard rejected in production. |
+| `ALLOWED_HOSTS` | `localhost,127.0.0.1` | Comma-separated hostnames the API is served on (production trusted-host check). |
+| `ACCESS_TOKEN_MINUTES` | `30` | JWT access-token lifetime in minutes (1–1440). |
 | `MAX_UPLOAD_BYTES` | `5242880` (5 MiB) | Maximum accepted upload size for file analysis. |
 | `BOOTSTRAP_ADMIN_EMAIL` | _(empty)_ | One-time admin promotion at startup (see above). Remove after use. |
-| `ENVIRONMENT` | `development` | Deployment environment label. |
+| `REDIS_URL` | _(empty = in-memory)_ | Shared rate-limit storage, e.g. `redis://localhost:6379/0`. Required for multi-worker deployments. |
+| `RATE_LIMIT_ENABLED` | `true` | Enables per-IP rate limits. Keep enabled outside tests. |
 | `APP_NAME` | `AegisNova` | Application name. |
 
-> Note: if `backend/.env.example` is missing in your checkout, create `backend/.env` with at least `SECRET_KEY=<a-long-random-string>`.
+**Round-2 optional integrations** (in progress; each feature stays off
+until configured). Names below match `backend/app/config.py` (and
+`backend/.env.example`, except `AI_TIMEOUT_SECONDS`):
 
-## API Documentation
+| Variable | Default | Description |
+|---|---|---|
+| `APP_BASE_URL` | `http://localhost:5173` | Public frontend base URL used to build links in outgoing email. |
+| `SMTP_HOST` / `SMTP_PORT` | _(empty)_ / `587` | Mail server for password-reset / verification email. Port 465 = implicit TLS, otherwise STARTTLS. No host = no mail sent (development responses carry a dev-only token instead). |
+| `SMTP_USER` / `SMTP_PASSWORD` | _(empty)_ | SMTP credentials. Secret — never commit. |
+| `SMTP_FROM` | _(empty)_ | From address for outgoing email. |
+| `REQUIRE_EMAIL_VERIFICATION` | `false` | When `true`, unverified accounts cannot log in. Leave off unless SMTP works. |
+| `VIRUSTOTAL_API_KEY` | _(empty = provider unavailable)_ | VirusTotal threat-intel key. Secret. Lookups send the indicator to the provider. |
+| `URLHAUS_AUTH_KEY` | _(empty = provider unavailable)_ | URLhaus threat-intel auth key. Secret. |
+| `PHISHTANK_API_KEY` | _(empty = provider unavailable)_ | PhishTank threat-intel key. Secret. |
+| `AI_PROVIDER` | _(empty)_ | Assistant AI provider label (OpenAI-compatible API). |
+| `AI_API_KEY` | _(empty = rule-based fallback)_ | AI provider API key. Secret. In AI mode the user's message/history are sent to the provider; responses are labelled `mode="ai"`, otherwise `mode="fallback"`. |
+| `AI_MODEL` | `gpt-4o-mini` | AI model name. |
+| `AI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible endpoint base URL. |
+| `AI_TIMEOUT_SECONDS` | `15` | AI request timeout (1–60s); on failure the rule-based fallback answers. |
 
-FastAPI generates interactive OpenAPI docs automatically:
+Frontend: `VITE_API_URL` (build-time, default `http://127.0.0.1:8000`).
+
+## API documentation
+
+Full reference, including the round-2 contract and its verification
+status: [docs/API.md](docs/API.md).
+
+FastAPI also generates interactive OpenAPI docs in development:
 
 - **Swagger UI:** <http://127.0.0.1:8000/docs>
 - **ReDoc:** <http://127.0.0.1:8000/redoc>
 - **OpenAPI schema:** <http://127.0.0.1:8000/openapi.json>
 
-Use the Swagger UI "Authorize" button with a JWT obtained from the login endpoint to try authenticated endpoints.
+Use the Swagger UI "Authorize" button with a JWT from the login endpoint
+to try authenticated endpoints. Docs endpoints are disabled in
+production.
 
-## Running Tests
+## Running tests & checks
 
 ```bash
+# Backend tests + lint
 cd backend
-python -m unittest discover -s tests
-```
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest tests -q
+ruff check --select E9,F app tests   # pip install ruff (CI lint scope)
 
-Frontend production build check:
-
-```bash
+# Frontend type-check + production build
 cd frontend
+npm ci
 npm run build
 ```
 
+CI (`.github/workflows/ci.yml`) runs backend lint + tests, the frontend
+build, and dependency audits (`pip-audit`, `npm audit --audit-level=high`).
+The audit job is currently **advisory (non-blocking)** — findings are
+printed in the CI log and must be reviewed; it is not yet a passing
+security gate. Dependabot proposes weekly pip/npm/GitHub-Actions updates.
+
 ## Security
 
-- Analyzers are deliberately safe and passive: no outbound requests to submitted URLs, no file execution, no host/port probing. **Do not scan systems without explicit written authorization.**
-- Before any public deployment you still need: HTTPS, a managed secret store, PostgreSQL with migrations, centralized logs, backups, monitoring, dependency scanning, penetration testing, and a reviewed deployment configuration.
-- Not yet implemented: refresh-token rotation, email verification, password reset, MFA, external identity providers. The in-memory rate limiter is per-process and is not a substitute for a reverse-proxy/WAF limiter. SQLite is for local development.
-- Found a vulnerability? Please follow [SECURITY.md](SECURITY.md) — do not open a public issue for security reports.
+- Analyzers are deliberately safe and passive: no outbound requests to
+  submitted URLs, no file execution, no host/port probing. **Do not scan
+  systems without explicit written authorization.** Round-2 threat-intel
+  lookup is the single, explicit exception (indicator sent to the
+  configured provider only when the user runs a lookup).
+- Before any public deployment you still need: HTTPS reverse proxy, a
+  managed secret store, PostgreSQL, Redis-backed rate limits,
+  centralized logs, backups with tested restores, monitoring, and a
+  reviewed deployment configuration — see
+  [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+- Known limitations are listed below and in
+  [docs/AUDIT-2026-12-25.md](docs/AUDIT-2026-12-25.md). Heuristic scores
+  are indicators, not verdicts; a LOW score does not mean "safe".
+- Found a vulnerability? Please follow [SECURITY.md](SECURITY.md) — do
+  not open a public issue for security reports.
+
+## Limitations (honest list)
+
+- Academic MVP; not certified, not penetration-tested, no load testing,
+  no uptime/support guarantees.
+- Round 1 has no password reset, MFA, email verification, refresh
+  tokens, or external identity providers (reset + MFA are round 2, in
+  progress). A forgotten password currently means a lost account.
+- Assistant is rule-based unless/until an AI provider is configured in
+  round 2; the web UI assistant and the `/api/assistant` endpoint are
+  separate implementations today (unification is round-2 work).
+- Learning progress is stored in the browser only until the round-2
+  learning-progress API lands and the UI uses it.
+- No database migrations yet: schema upgrades are additive-only via
+  `ensure_schema()`; Alembic is in requirements but not configured.
+- Python dependencies are version ranges without a lockfile; installs
+  are not fully reproducible.
+- In-memory rate limiting is per-process without `REDIS_URL`; SQLite is
+  for local development only.
+- No frontend tests/lint yet (TypeScript check runs in the build); UI is
+  a single large component file without routing/deep links.
+- No account deletion/data-export or privacy/retention policy built in;
+  scan subjects/findings are stored until deleted per-scan.
+- Screenshots/demo: none in the repo yet (placeholder above).
 
 ## Contributing
 
-Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md) first. Good first steps: run the app locally, run the tests, then pick an open issue or open one to discuss your idea before large changes.
+Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md)
+and our [Code of Conduct](CODE_OF_CONDUCT.md) first. Good first steps:
+run the app locally, run the tests, then pick an open issue or open one
+to discuss your idea before large changes. Defensive-only and
+no-fake-claims rules apply (see CONTRIBUTING).
 
 ## Roadmap
 
-Planned / under consideration (not yet implemented — no dates promised):
+Planned / under consideration (no dates promised; round-2 items are in
+progress, the rest are not started):
 
-- [ ] Email verification and password reset
-- [ ] Refresh-token rotation and optional MFA
-- [ ] Database migrations (Alembic) and a documented PostgreSQL deployment guide
+- [ ] Round 2: password reset (SMTP), TOTP MFA, threat-intel
+      status/lookup, report JSON/PDF export, server-side learning
+      progress, admin health, honest assistant mode
+- [ ] Email verification and refresh-token rotation
+- [ ] Database migrations (Alembic) and Python dependency lockfile
+- [ ] Split backend routes into routers; split `App.tsx` into components
+      with routing; frontend tests + lint
 - [ ] More analyzer rules with unit-test coverage for each rule
-- [ ] Exportable report formats beyond JSON
 - [ ] Screenshots and a short demo walkthrough in this README
-- [ ] Accessibility and internationalization improvements for the dashboard
+- [ ] Accessibility and internationalization improvements
+- [ ] Account deletion / data export and a privacy policy
 
 ## License
 
-<!-- TODO (maintainer): choose and add a LICENSE file, then update this section. -->
-No license file has been added yet. Until a license is chosen and a `LICENSE` file is committed, default copyright applies and reuse/redistribution rights are not granted. See the repository issues/discussions for the license decision.
+MIT — see [LICENSE](LICENSE).

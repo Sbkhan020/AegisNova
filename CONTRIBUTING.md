@@ -38,17 +38,38 @@ App: <http://localhost:5173> · API docs: <http://127.0.0.1:8000/docs>
 4. Match the existing style:
    - Backend: typed Python, FastAPI + Pydantic schemas, SQLAlchemy models. Validate all input; keep security headers/CORS/rate limits intact.
    - Frontend: React + TypeScript function components; no tokens in `localStorage`.
-5. Add or update tests for analyzer logic and bug fixes.
-6. Update the README/docs if behavior or configuration changes.
+5. Add or update tests for analyzer logic and bug fixes. New endpoints
+   need tests (auth, owner-scoping/IDOR, validation, rate limits where
+   applicable).
+6. Update the README/docs if behavior or configuration changes —
+   including `docs/API.md` for endpoint changes and the README env table
+   (+ `backend/.env.example` placeholders) for new settings. If a feature
+   sends data to a third party (SMTP, threat intel, AI), document
+   exactly what is sent, keep it off by default, and label its mode
+   honestly in the UI/API.
 
 ## Running tests & checks
 
 ```bash
-cd backend && python -m unittest discover -s tests
-cd frontend && npm run build
+# Backend: tests + lint (ruff E9,F scope, same as CI; no config file yet)
+cd backend
+pip install -r requirements.txt -r requirements-dev.txt
+pip install ruff
+python -m pytest tests -q
+ruff check --select E9,F app tests
+
+# Frontend: type-check + production build
+cd frontend
+npm ci
+npm run build
 ```
 
-Both must pass before you open a PR (CI runs the same checks).
+All of the above must pass before you open a PR (CI runs the same
+checks). CI also runs dependency audits (`pip-audit`,
+`npm audit --audit-level=high`) in an **advisory (non-blocking)** job —
+check its log output on your PR and fix or flag anything your change
+introduces. Dependabot opens weekly pip/npm/GitHub-Actions update PRs;
+please don't bundle unrelated dependency bumps into feature PRs.
 
 ## Commit messages
 
@@ -72,4 +93,5 @@ Use the issue templates. For **security vulnerabilities**, do not open a public 
 
 ## License note
 
-A project license is being decided by the maintainer. By contributing, you agree your contribution may be distributed under the license ultimately adopted for the project; if that doesn't work for you, please raise it in your PR before merging.
+AegisNova is MIT-licensed (see [LICENSE](LICENSE)). By contributing, you
+agree your contribution is distributed under the same license.
