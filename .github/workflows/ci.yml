@@ -25,18 +25,20 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: backend/requirements.txt
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt -r requirements-dev.txt
 
       - name: Run unit tests
         env:
           # Test-only dummy secret (not a real credential); required by app config.
           SECRET_KEY: ci-test-only-secret-key-0123456789
-        run: python -m unittest discover -s tests -v
+        run: python -m pytest tests -q
 
   frontend-build:
     name: Frontend build
