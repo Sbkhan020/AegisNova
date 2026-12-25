@@ -9,18 +9,18 @@
     "preview": "vite preview --host 0.0.0.0",
     "typecheck": "tsc -b --pretty false",
     "lint": "tsc -p tsconfig.json --noEmit --noUnusedLocals --noUnusedParameters --pretty false",
-    "test": "tsc src/lib.ts src/lib.test.ts src/node-test.d.ts --outDir .test-dist --module nodenext --target es2022 --moduleResolution nodenext --skipLibCheck --strict && node --test .test-dist/lib.test.js"
+    "test": "tsc --ignoreConfig src/lib.ts src/lib.test.ts src/node-test.d.ts --outDir .test-dist --module nodenext --target es2022 --moduleResolution nodenext --skipLibCheck --strict && node --test .test-dist/lib.test.js"
   },
   "dependencies": {
-    "lucide-react": "^0.468.0",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "lucide-react": "^1.95.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^4.3.4",
-    "typescript": "^5.7.2",
-    "vite": "^5.4.14"
+    "@vitejs/plugin-react": "^6.4.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
   }
 }
