@@ -184,7 +184,7 @@ class LearningProgressIn(_StrictModel):
 
 class AdminUserPatch(_StrictModel):
     is_active: bool | None = None
-    role: Literal["user", "admin"] | None = None
+    role: Literal["user", "analyst", "admin", "super_admin"] | None = None
 
 
 class UserOut(BaseModel):

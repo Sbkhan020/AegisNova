@@ -128,7 +128,7 @@ ensure_schema()
 # later registration. Remove BOOTSTRAP_ADMIN_EMAIL after first promotion.
 if settings.bootstrap_admin_email:
     with SessionLocal() as _db:
-        if not _db.query(User).filter(User.role == "admin").first():
+        if not _db.query(User).filter(User.role.in_(("admin","super_admin"))).first():
             _user = (
                 _db.query(User)
                 .filter(func.lower(User.email) == settings.bootstrap_admin_email.strip().lower())
@@ -190,9 +190,13 @@ def current_user(
 
 
 def admin_user(user: User = Depends(current_user)) -> User:
-    if user.role != "admin":
+    if user.role not in ("admin","super_admin"):
         raise HTTPException(403, "Administrator access required")
     return user
+
+
+from .master import make_router as _make_master_router
+app.include_router(_make_master_router(current_user))
 
 
 def _audit(db: Session, actor_id: int | None, action: str, target: str, detail: str = "") -> None:
@@ -1220,7 +1224,7 @@ def admin_health(admin: User = Depends(admin_user), db: Session = Depends(get_db
         "providers_configured": settings.provider_status,
         "counts": {
             "users": db.query(User).count(),
-            "admins": db.query(User).filter(User.role == "admin").count(),
+            "admins": db.query(User).filter(User.role.in_(("admin","super_admin"))).count(),
             "scans": db.query(Scan).count(),
             "high_risk_scans": db.query(Scan).filter(Scan.risk == "HIGH").count(),
             "mfa_enabled_users": db.query(User).filter(User.mfa_enabled.is_(True)).count(),

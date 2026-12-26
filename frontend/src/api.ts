@@ -230,6 +230,22 @@ export const api = {
   assistant: (message: string, history: { role: string; content: string }[]) =>
     post('/api/assistant', { message, history }),
 
+  ip: (ip: string) => post('/api/scans/ip', { ip }),
+  overview: () => request('/api/dashboard/overview'),
+  news: () => request('/api/news'),
+  newsRefresh: () => post('/api/news/refresh', {}),
+  bookmark: (id: number) => post(`/api/news/bookmarks/${id}`, {}),
+  alerts: () => request('/api/alerts'),
+  alertPatch: (id: number, status: string) => request(`/api/alerts/${id}`, {method:'PATCH', body: JSON.stringify({status})}),
+  simulator: () => request('/api/simulator'),
+  simAnswer: (scenario_id: number, choice: number) => post('/api/simulator/answer', {scenario_id, choice}),
+  devices: () => request('/api/devices'),
+  deviceAdd: (body: unknown) => post('/api/devices', body),
+  assets: () => request('/api/assets'),
+  assetAdd: (body: unknown) => post('/api/assets', body),
+  vulns: () => request('/api/vulnerabilities'),
+  vulnAdd: (body: unknown) => post('/api/vulnerabilities', body),
+  threats: () => request('/api/threats'),
   // --- Admin ---
   admin: (limit = 50, offset = 0) => request(`/api/admin/overview?limit=${limit}&offset=${offset}`),
   adminHealth: () => request('/api/admin/health'),
