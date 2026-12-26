@@ -5,7 +5,7 @@ external reputation only when provider keys configured (else labelled blocked).
 """
 import csv, io, ipaddress, json, re, urllib.request, xml.etree.ElementTree as ET
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
