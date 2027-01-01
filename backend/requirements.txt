@@ -13,4 +13,4 @@ slowapi>=0.1.9,<1.0
 # and crashes on Python 3.12+ the moment REDIS_URL is set. limits (slowapi's
 # storage layer) works with modern redis-py, pinned explicitly here.
 redis>=5.0,<6.0
-cryptography>=42.0,<52.0
+cryptography>=51.0.1,<52.0
