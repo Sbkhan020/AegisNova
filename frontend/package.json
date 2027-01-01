@@ -12,7 +12,7 @@
     "test": "tsc --ignoreConfig src/lib.ts src/lib.test.ts src/node-test.d.ts --outDir .test-dist --module nodenext --target es2022 --moduleResolution nodenext --skipLibCheck --strict && node --test .test-dist/lib.test.js"
   },
   "dependencies": {
-    "lucide-react": "^1.95.0",
+    "lucide-react": "^1.96.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
